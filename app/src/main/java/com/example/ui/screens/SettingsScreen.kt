@@ -22,11 +22,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoDelete
+import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.Power
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -35,6 +37,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -48,11 +54,18 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.R
 import com.example.data.FormatUtils
+import com.example.data.SystemPreferences
 import com.example.model.AppPreferences
 import com.example.model.SystemSnapshot
 import com.example.model.ThemeMode
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.TinhGonTheme
+
+private enum class AlertPermissionTarget {
+    SMART_ALERTS,
+    CHARGE_ALERT,
+    WEAK_CHARGER
+}
 
 @Composable
 fun SettingsScreen(
@@ -61,6 +74,9 @@ fun SettingsScreen(
     onToggleUltraLite: (Boolean) -> Unit,
     onToggleAutoTrim: (Boolean) -> Unit,
     onToggleSmartAlerts: (Boolean) -> Unit,
+    onToggleChargeAlert: (Boolean) -> Unit,
+    onSelectChargeTarget: (Int) -> Unit,
+    onToggleWeakChargerAlert: (Boolean) -> Unit,
     onShowMessage: (String) -> Unit,
     onSelectTheme: (ThemeMode) -> Unit,
     onClearHistory: () -> Unit,
@@ -69,31 +85,41 @@ fun SettingsScreen(
     val semantic = TinhGonTheme.semantic
     val context = LocalContext.current
     val deniedMessage = stringResource(R.string.settings_smart_alerts_denied)
+    var pendingTarget by remember { mutableStateOf<AlertPermissionTarget?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val target = pendingTarget
+        pendingTarget = null
         if (granted) {
-            onToggleSmartAlerts(true)
+            when (target) {
+                AlertPermissionTarget.SMART_ALERTS -> onToggleSmartAlerts(true)
+                AlertPermissionTarget.CHARGE_ALERT -> onToggleChargeAlert(true)
+                AlertPermissionTarget.WEAK_CHARGER -> onToggleWeakChargerAlert(true)
+                null -> Unit
+            }
         } else {
             onShowMessage(deniedMessage)
         }
     }
 
-    val handleSmartAlertsToggle: (Boolean) -> Unit = { nextEnabled ->
-        if (!nextEnabled) {
-            onToggleSmartAlerts(false)
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        } else {
-            onToggleSmartAlerts(true)
+    val requestOrToggle: (AlertPermissionTarget, Boolean, (Boolean) -> Unit) -> Unit =
+        { target, nextEnabled, action ->
+            if (!nextEnabled) {
+                action(false)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                pendingTarget = target
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                action(true)
+            }
         }
-    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -154,8 +180,84 @@ fun SettingsScreen(
                         title = stringResource(R.string.settings_smart_alerts_title),
                         description = stringResource(R.string.settings_smart_alerts_desc),
                         checked = preferences.smartAlertsEnabled,
-                        onCheckedChange = handleSmartAlertsToggle,
+                        onCheckedChange = {
+                            requestOrToggle(AlertPermissionTarget.SMART_ALERTS, it, onToggleSmartAlerts)
+                        },
                         testTag = "smart_alerts_switch"
+                    )
+                }
+            }
+        }
+
+        // Battery & Charge Alerts (#5)
+        item(key = "battery_alerts_section") {
+            Text(
+                text = stringResource(R.string.settings_section_battery_alerts),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, semantic.cardBorder),
+                tonalElevation = 0.dp
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SwitchSettingRow(
+                        icon = Icons.Rounded.BatteryChargingFull,
+                        title = stringResource(R.string.settings_charge_alert_title),
+                        description = stringResource(
+                            R.string.settings_charge_alert_desc,
+                            preferences.chargeAlertTargetPercent
+                        ),
+                        checked = preferences.chargeAlertEnabled,
+                        onCheckedChange = {
+                            requestOrToggle(AlertPermissionTarget.CHARGE_ALERT, it, onToggleChargeAlert)
+                        },
+                        testTag = "charge_alert_switch"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 50.dp, end = 16.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.settings_charge_target_label),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SystemPreferences.SUPPORTED_CHARGE_TARGETS.forEach { target ->
+                                ThemeOptionChip(
+                                    label = "$target%",
+                                    selected = preferences.chargeAlertTargetPercent == target,
+                                    onClick = { onSelectChargeTarget(target) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("charge_target_${target}_chip")
+                                )
+                            }
+                        }
+                    }
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        color = semantic.cardBorder
+                    )
+                    SwitchSettingRow(
+                        icon = Icons.Rounded.Power,
+                        title = stringResource(R.string.settings_weak_charger_title),
+                        description = stringResource(R.string.settings_weak_charger_desc),
+                        checked = preferences.weakChargerAlertEnabled,
+                        onCheckedChange = {
+                            requestOrToggle(AlertPermissionTarget.WEAK_CHARGER, it, onToggleWeakChargerAlert)
+                        },
+                        testTag = "weak_charger_alert_switch"
                     )
                 }
             }
@@ -480,7 +582,8 @@ private fun DeviceInfoRow(label: String, value: String) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(0.9f)
         )
         Spacer(modifier = Modifier.width(12.dp))
         Text(
@@ -489,7 +592,10 @@ private fun DeviceInfoRow(label: String, value: String) {
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = JetBrainsMono
             ),
-            color = MaterialTheme.colorScheme.onSurface
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            modifier = Modifier.weight(1.1f)
         )
     }
 }

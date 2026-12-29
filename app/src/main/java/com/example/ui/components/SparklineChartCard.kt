@@ -69,6 +69,7 @@ fun SparklineChartCard(
     emptyHint: String? = null,
     customBadge: ChartBadge? = null,
     extraControls: (@Composable () -> Unit)? = null,
+    compareByMagnitudeWhenNegative: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val semantic = TinhGonTheme.semantic
@@ -82,8 +83,15 @@ fun SparklineChartCard(
     }
 
     val yBounds = remember(values, minAxisFloor, maxAxisCeil, minVal, maxVal) {
-        val lo = min(minAxisFloor, (minVal ?: minAxisFloor) - if (minVal != null && minVal < 0f) 40f else 2f)
-        val hi = max(maxAxisCeil, (maxVal ?: maxAxisCeil) + if (maxVal != null && maxVal > 100f) 40f else 2f)
+        val loPad = when {
+            minVal == null -> 2f
+            minVal < -100f -> 40f
+            minVal < 0f -> 1.5f
+            else -> 2f
+        }
+        val hiPad = if (maxVal != null && maxVal > 100f) 40f else 2f
+        val lo = min(minAxisFloor, (minVal ?: minAxisFloor) - loPad)
+        val hi = max(maxAxisCeil, (maxVal ?: maxAxisCeil) + hiPad)
         lo to max(hi, lo + 2f)
     }
 
@@ -351,17 +359,45 @@ fun SparklineChartCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             } else {
+                val (firstLabel, firstVal, secondLabel, secondVal) = when {
+                    compareByMagnitudeWhenNegative && minVal != null && maxVal != null && maxVal <= 0f -> {
+                        // All discharging: show smaller drain magnitude (-381) as "Xả nhẹ" and larger drain (-587) as "Xả mạnh"
+                        Quad(
+                            stringResource(R.string.monitor_stat_drain_low),
+                            maxVal,
+                            stringResource(R.string.monitor_stat_drain_high),
+                            minVal
+                        )
+                    }
+                    compareByMagnitudeWhenNegative && minVal != null && maxVal != null && minVal < 0f && maxVal > 0f -> {
+                        // Mixed session: clearly label peak discharge vs peak charge
+                        Quad(
+                            stringResource(R.string.monitor_stat_drain_peak),
+                            minVal,
+                            stringResource(R.string.monitor_stat_charge_peak),
+                            maxVal
+                        )
+                    }
+                    else -> {
+                        Quad(
+                            stringResource(R.string.monitor_stat_min),
+                            minVal,
+                            stringResource(R.string.monitor_stat_max),
+                            maxVal
+                        )
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     ChartFooterStat(
-                        label = stringResource(R.string.monitor_stat_min),
-                        value = if (minVal != null) "${formatValue(minVal)}$unitSuffix" else "--"
+                        label = firstLabel,
+                        value = if (firstVal != null) "${formatValue(firstVal)}$unitSuffix" else "--"
                     )
                     ChartFooterStat(
-                        label = stringResource(R.string.monitor_stat_max),
-                        value = if (maxVal != null) "${formatValue(maxVal)}$unitSuffix" else "--"
+                        label = secondLabel,
+                        value = if (secondVal != null) "${formatValue(secondVal)}$unitSuffix" else "--"
                     )
                     ChartFooterStat(
                         label = stringResource(R.string.monitor_stat_now),
@@ -400,3 +436,10 @@ private fun ChartFooterStat(
         )
     }
 }
+
+private data class Quad<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D
+)

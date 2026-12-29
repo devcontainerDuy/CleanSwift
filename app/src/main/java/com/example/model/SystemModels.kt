@@ -33,14 +33,16 @@ data class CleanItem(
     val subtitle: String,
     val sizeBytes: Long,
     val isDirectory: Boolean = false,
-    val isCache: Boolean = false
+    val isCache: Boolean = false,
+    val isHidden: Boolean = false
 )
 
 enum class CleanItemCategory {
     CACHE,
     JUNK,
     APK,
-    RESIDUAL
+    RESIDUAL,
+    LARGE
 }
 
 data class SafCategoryBucket(
@@ -56,12 +58,19 @@ data class SafScanSummary(
     val folderName: String,
     val junkBucket: SafCategoryBucket = SafCategoryBucket(),
     val apkBucket: SafCategoryBucket = SafCategoryBucket(),
-    val residualBucket: SafCategoryBucket = SafCategoryBucket()
+    val residualBucket: SafCategoryBucket = SafCategoryBucket(),
+    val largeFilesBucket: SafCategoryBucket = SafCategoryBucket(),
+    val includesHidden: Boolean = false,
+    val hiddenItemCount: Int = 0
 ) {
     val junkFileCount: Int
         get() = junkBucket.fileCount + apkBucket.fileCount + residualBucket.fileCount
     val junkBytes: Long
         get() = junkBucket.totalBytes + apkBucket.totalBytes + residualBucket.totalBytes
+    val largeFilesCount: Int
+        get() = largeFilesBucket.fileCount
+    val largeFilesBytes: Long
+        get() = largeFilesBucket.totalBytes
 }
 
 data class SystemSnapshot(
@@ -112,6 +121,7 @@ data class CleanSelection(
     val includeSafJunk: Boolean = false,
     val includeSafApk: Boolean = false,
     val includeSafResidual: Boolean = false,
+    val includeSafLarge: Boolean = false,
     val includeRamBoost: Boolean = false,
     val includeCpuOptimize: Boolean = false,
     val excludedItemIds: Set<String> = emptySet()
@@ -120,13 +130,13 @@ data class CleanSelection(
         categoryChecked && itemId !in excludedItemIds
 
     val anySafSelected: Boolean
-        get() = includeSafJunk || includeSafApk || includeSafResidual
+        get() = includeSafJunk || includeSafApk || includeSafResidual || includeSafLarge
 
     val anyStorageSelected: Boolean
         get() = includeAppCache || anySafSelected
 
     val storageSelectedCount: Int
-        get() = listOf(includeAppCache, includeSafJunk, includeSafApk, includeSafResidual).count { it }
+        get() = listOf(includeAppCache, includeSafJunk, includeSafApk, includeSafResidual, includeSafLarge).count { it }
 
     val selectedCount: Int
         get() = listOf(
@@ -134,6 +144,7 @@ data class CleanSelection(
             includeSafJunk,
             includeSafApk,
             includeSafResidual,
+            includeSafLarge,
             includeRamBoost,
             includeCpuOptimize
         ).count { it }
@@ -161,15 +172,109 @@ data class CleanHistoryEntry(
     val ramDeltaBytes: Long
 )
 
+data class BatteryHealthSample(
+    val dayEpoch: Long,
+    val estimatedFullMah: Int,
+    val healthPercent: Int? = null
+)
+
+enum class BatteryConfidence {
+    NONE,
+    LOW,
+    MEDIUM,
+    HIGH
+}
+
+data class BatteryChargeSession(
+    val timestampMs: Long,
+    val startPercent: Int,
+    val endPercent: Int,
+    val deliveredMah: Int,
+    val estimatedFullMah: Int,
+    val usedChargeCounter: Boolean
+) {
+    val deltaPercent: Int get() = (endPercent - startPercent).coerceAtLeast(0)
+}
+
+data class ActiveChargeSession(
+    val startPercent: Int,
+    val currentPercent: Int,
+    val deliveredMah: Int,
+    val avgCurrentMa: Int,
+    val elapsedMinutes: Int
+) {
+    val deltaPercent: Int get() = (currentPercent - startPercent).coerceAtLeast(0)
+}
+
+data class AppCacheItem(
+    val packageName: String,
+    val appLabel: String,
+    val cacheBytes: Long
+)
+
+data class AppCacheScanState(
+    val hasPermission: Boolean = false,
+    val isScanning: Boolean = false,
+    val isSupportedApi: Boolean = true,
+    val items: List<AppCacheItem> = emptyList(),
+    val lastScannedAtMs: Long = 0L
+)
+
+enum class AppCacheFilter(val minBytes: Long) {
+    ALL(0L),
+    OVER_10MB(10L * 1024L * 1024L),
+    OVER_50MB(50L * 1024L * 1024L)
+}
+
+enum class TaskManagerFilter {
+    ALL,
+    RECENT,
+    BACKGROUND
+}
+
+enum class TaskManagerSort {
+    LAST_USED,
+    USAGE_TIME
+}
+
+data class RunningAppProcessItem(
+    val packageName: String,
+    val appLabel: String,
+    val lastUsedTimeMs: Long,
+    val foregroundTimeMs: Long,
+    val isRecent: Boolean,
+    val isStoppedByUser: Boolean = false,
+    val cacheBytesHint: Long = 0L
+)
+
+data class TaskManagerState(
+    val hasPermission: Boolean = false,
+    val isScanning: Boolean = false,
+    val isEndingTasks: Boolean = false,
+    val endingPackageName: String? = null,
+    val sessionFreedRamBytes: Long = 0L,
+    val ownRamBytes: Long = 0L,
+    val items: List<RunningAppProcessItem> = emptyList(),
+    val lastScannedAtMs: Long = 0L
+)
+
 data class AppPreferences(
     val ultraLiteMode: Boolean = false,
     val autoTrimCacheOnLaunch: Boolean = true,
+    val showHiddenFiles: Boolean = false,
     val smartAlertsEnabled: Boolean = false,
+    val chargeAlertEnabled: Boolean = false,
+    val chargeAlertTargetPercent: Int = 85,
+    val weakChargerAlertEnabled: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val lastCleanTimestampMs: Long = 0L,
     val totalFreedBytes: Long = 0L,
     val selectedSafUri: String? = null,
-    val history: List<CleanHistoryEntry> = emptyList()
+    val history: List<CleanHistoryEntry> = emptyList(),
+    val batteryHealthHistory: List<BatteryHealthSample> = emptyList(),
+    val customDesignCapacityMah: Int? = null,
+    val batteryChargeSessions: List<BatteryChargeSession> = emptyList(),
+    val currentUnitIsMicroAmps: Boolean? = null
 )
 
 enum class BatteryChargeStatus {
@@ -208,11 +313,27 @@ data class BatteryTelemetry(
     val voltageMv: Int? = null,
     val currentNowMa: Int? = null,
     val currentAverageMa: Int? = null,
+    val currentSmoothedMa: Int? = null,
     val powerWatts: Float? = null,
+    val powerSignedWatts: Float? = null,
+    val powerSmoothedWatts: Float? = null,
     val chargeCounterMah: Int? = null,
     val maxDesignCapacityMah: Int? = null,
+    val autoDetectedDesignCapacityMah: Int? = null,
+    val isDesignCapacityCustom: Boolean = false,
     val estimatedFullCapacityMah: Int? = null,
     val estimatedHealthPercent: Int? = null,
+    val estimatedWearPercent: Int? = null,
+    val estimatedMinutesToFull: Int? = null,
+    val estimatedMinutesTo80: Int? = null,
+    val estimatedFullAtMs: Long? = null,
+    val estimatedMinutesRemaining: Int? = null,
+    val drainPercentPerHour: Float? = null,
+    val etaIsStabilizing: Boolean = false,
+    val healthConfidence: BatteryConfidence = BatteryConfidence.NONE,
+    val dualCellSuspected: Boolean = false,
+    val calibratedSessionCount: Int = 0,
+    val activeChargeSession: ActiveChargeSession? = null,
     val capacitySourceLabel: String = "",
     val technology: String = "",
     val isCharging: Boolean = false
@@ -229,6 +350,7 @@ data class MetricSample(
     val tempCelsius: Float?,
     val currentMa: Int?,
     val voltageMv: Int?,
-    val powerWatts: Float? = null
+    val powerWatts: Float? = null,
+    val isCharging: Boolean? = null
 )
 

@@ -5,11 +5,17 @@ import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.FormatUtils
 import com.example.data.SystemMetricsRepository
 import com.example.data.SystemPreferences
 import com.example.data.SystemShortcutType
+import com.example.model.AppCacheFilter
+import com.example.model.AppCacheScanState
 import com.example.model.AppPreferences
 import com.example.model.AppTab
+import com.example.model.BatteryChargeSession
+import com.example.model.BatteryConfidence
+import com.example.model.BatteryHealthSample
 import com.example.model.ChargeChartMode
 import com.example.model.CleanHistoryEntry
 import com.example.model.CleanItemCategory
@@ -17,6 +23,7 @@ import com.example.model.CleanResult
 import com.example.model.CleanSelection
 import com.example.model.MetricSample
 import com.example.model.SystemSnapshot
+import com.example.model.TaskManagerState
 import com.example.model.ThemeMode
 import com.example.worker.HealthCheckWorker
 import kotlinx.coroutines.Job
@@ -41,7 +48,13 @@ data class CleanerUiState(
     val showResultDialog: Boolean = false,
     val snackMessage: String? = null,
     val telemetrySamples: List<MetricSample> = emptyList(),
-    val chargeChartMode: ChargeChartMode = ChargeChartMode.CURRENT_MA
+    val chargeChartMode: ChargeChartMode = ChargeChartMode.CURRENT_MA,
+    val appCacheState: AppCacheScanState = AppCacheScanState(),
+    val appCacheFilter: AppCacheFilter = AppCacheFilter.ALL,
+    val selectedAppCachePackages: Set<String> = emptySet(),
+    val pendingAppQueue: List<String> = emptyList(),
+    val sessionCacheFreedBytes: Long = 0L,
+    val taskManagerState: TaskManagerState = TaskManagerState()
 )
 
 class CleanerViewModel(application: Application) : AndroidViewModel(application) {
@@ -58,9 +71,12 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         val defaultLowRam = repository.isLowRamHardware()
         val loadedPrefs = preferencesStore.load(defaultLowRam)
         _uiState.update { it.copy(preferences = loadedPrefs) }
-        if (loadedPrefs.smartAlertsEnabled) {
-            HealthCheckWorker.schedule(application)
-        }
+        HealthCheckWorker.syncSchedule(
+            context = application,
+            smartAlertsEnabled = loadedPrefs.smartAlertsEnabled,
+            chargeAlertEnabled = loadedPrefs.chargeAlertEnabled,
+            weakChargerAlertEnabled = loadedPrefs.weakChargerAlertEnabled
+        )
 
         viewModelScope.launch {
             if (loadedPrefs.autoTrimCacheOnLaunch) {
@@ -73,6 +89,10 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
 
     fun onStart() {
         isForeground = true
+        if (_uiState.value.activeTab == AppTab.CLEAN) {
+            refreshInstalledAppsCache()
+            refreshTaskManager()
+        }
         restartPolling()
     }
 
@@ -86,8 +106,10 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         val previous = _uiState.value.activeTab
         _uiState.update { it.copy(activeTab = tab) }
         if (tab == AppTab.CLEAN && previous != AppTab.CLEAN) {
-            // Refresh storage & SAF once when entering Clean tab instead of polling every 2.5s
+            // Refresh storage, SAF, installed app caches & Mini Task Manager once when entering Clean tab
             refreshSnapshot(showSpinner = false, includeStorageScan = true, includeSafScan = true)
+            refreshInstalledAppsCache()
+            refreshTaskManager()
         }
         restartPolling()
     }
@@ -106,12 +128,24 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 _uiState.update { it.copy(isScanning = true) }
             }
             val current = _uiState.value
-            val safUri = current.preferences.selectedSafUri
-            val snap = repository.collectSnapshot(
-                safTreeUri = safUri,
+            val snap = collectSnapshotWithPrefs(
+                prefs = current.preferences,
                 includeStorageScan = includeStorageScan,
                 includeSafScan = includeSafScan,
                 previousSnapshot = current.snapshot
+            )
+            val batterySideEffects = persistBatterySideEffects(snap)
+            val latestPrefs = _uiState.value.preferences
+            HealthCheckWorker.checkAndPostChargeAlerts(
+                context = getApplication(),
+                prefs = preferencesStore,
+                chargeAlertEnabled = latestPrefs.chargeAlertEnabled,
+                chargeTargetPercent = latestPrefs.chargeAlertTargetPercent,
+                weakChargerAlertEnabled = latestPrefs.weakChargerAlertEnabled,
+                levelPercent = snap.battery.levelPercent,
+                status = snap.battery.status,
+                powerSource = snap.battery.powerSource,
+                powerWatts = snap.battery.powerWatts
             )
             _uiState.update { state ->
                 val nextSelection = if (includeStorageScan || includeSafScan) {
@@ -121,6 +155,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 }
                 state.copy(
                     snapshot = snap,
+                    preferences = applyBatterySideEffects(state.preferences, batterySideEffects),
                     selection = nextSelection,
                     isScanning = false,
                     isInitialLoading = false,
@@ -130,6 +165,105 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private data class BatterySideEffects(
+        val updatedHealthHistory: List<BatteryHealthSample>? = null,
+        val updatedSessions: List<BatteryChargeSession>? = null,
+        val detectedUnitIsMicroAmps: Boolean? = null
+    )
+
+    private suspend fun collectSnapshotWithPrefs(
+        prefs: AppPreferences,
+        includeStorageScan: Boolean,
+        includeSafScan: Boolean,
+        previousSnapshot: SystemSnapshot?
+    ): SystemSnapshot = repository.collectSnapshot(
+        safTreeUri = prefs.selectedSafUri,
+        includeStorageScan = includeStorageScan,
+        includeSafScan = includeSafScan,
+        includeHiddenFiles = prefs.showHiddenFiles,
+        customDesignCapacityMah = prefs.customDesignCapacityMah,
+        calibratedSessions = prefs.batteryChargeSessions,
+        knownCurrentUnitIsMicroAmps = prefs.currentUnitIsMicroAmps,
+        previousSnapshot = previousSnapshot
+    )
+
+    private fun persistBatterySideEffects(snap: SystemSnapshot): BatterySideEffects {
+        val detectedUnit = repository.getDetectedCurrentUnitIsMicroAmps()
+        val persistedUnit = _uiState.value.preferences.currentUnitIsMicroAmps
+        val unitToSave = if (detectedUnit != null && detectedUnit != persistedUnit) {
+            preferencesStore.setCurrentUnitIsMicroAmps(detectedUnit)
+            detectedUnit
+        } else {
+            null
+        }
+
+        val finalizedSession = repository.consumeFinalizedChargeSession()
+        val updatedSessions = finalizedSession?.let { preferencesStore.addBatteryChargeSession(it) }
+
+        // Only log daily battery health trend points from MEDIUM or HIGH confidence sources
+        val isReliableHealth = snap.battery.healthConfidence == BatteryConfidence.HIGH ||
+            snap.battery.healthConfidence == BatteryConfidence.MEDIUM
+        val updatedHistory = if (isReliableHealth && snap.battery.estimatedFullCapacityMah != null) {
+            preferencesStore.recordBatteryHealthSample(
+                snap.battery.estimatedFullCapacityMah,
+                snap.battery.estimatedHealthPercent
+            )
+        } else {
+            null
+        }
+
+        return BatterySideEffects(
+            updatedHealthHistory = updatedHistory,
+            updatedSessions = updatedSessions,
+            detectedUnitIsMicroAmps = unitToSave
+        )
+    }
+
+    private fun applyBatterySideEffects(prefs: AppPreferences, effects: BatterySideEffects): AppPreferences {
+        if (effects.updatedHealthHistory == null &&
+            effects.updatedSessions == null &&
+            effects.detectedUnitIsMicroAmps == null
+        ) {
+            return prefs
+        }
+        return prefs.copy(
+            batteryHealthHistory = effects.updatedHealthHistory ?: prefs.batteryHealthHistory,
+            batteryChargeSessions = effects.updatedSessions ?: prefs.batteryChargeSessions,
+            currentUnitIsMicroAmps = effects.detectedUnitIsMicroAmps ?: prefs.currentUnitIsMicroAmps
+        )
+    }
+
+    fun setCustomDesignCapacityMah(capacityMah: Int?) {
+        val clean = capacityMah?.takeIf { it in 800..25_000 }
+        preferencesStore.setCustomDesignCapacityMah(clean)
+        _uiState.update { state ->
+            state.copy(
+                preferences = state.preferences.copy(customDesignCapacityMah = clean),
+                snackMessage = if (clean != null) {
+                    "Đã đặt dung lượng thiết kế: $clean mAh"
+                } else {
+                    "Đã quay về dung lượng tự nhận diện"
+                }
+            )
+        }
+        refreshSnapshot(showSpinner = false, includeStorageScan = false, includeSafScan = false)
+    }
+
+    fun resetBatteryCalibration() {
+        preferencesStore.clearBatteryCalibration()
+        repository.resetBatteryCalibrationState()
+        _uiState.update { state ->
+            state.copy(
+                preferences = state.preferences.copy(
+                    batteryChargeSessions = emptyList(),
+                    batteryHealthHistory = emptyList()
+                ),
+                snackMessage = "Đã đặt lại dữ liệu hiệu chuẩn pin"
+            )
+        }
+        refreshSnapshot(showSpinner = false, includeStorageScan = false, includeSafScan = false)
+    }
+
     private fun buildAutoSelection(snap: SystemSnapshot, current: CleanSelection): CleanSelection {
         val saf = snap.safSummary
         val validIds = buildSet {
@@ -137,12 +271,15 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
             saf?.junkBucket?.items?.forEach { add(it.id) }
             saf?.apkBucket?.items?.forEach { add(it.id) }
             saf?.residualBucket?.items?.forEach { add(it.id) }
+            saf?.largeFilesBucket?.items?.forEach { add(it.id) }
         }
         return current.copy(
             includeAppCache = snap.appCacheBytes > 0L,
             includeSafJunk = (saf?.junkBucket?.fileCount ?: 0) > 0,
             includeSafApk = (saf?.apkBucket?.fileCount ?: 0) > 0,
             includeSafResidual = (saf?.residualBucket?.fileCount ?: 0) > 0,
+            // Never auto-select large files; user reviews & explicitly checks them
+            includeSafLarge = current.includeSafLarge && (saf?.largeFilesBucket?.fileCount ?: 0) > 0,
             excludedItemIds = current.excludedItemIds.intersect(validIds)
         )
     }
@@ -167,7 +304,8 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         tempCelsius = snap.battery.temperatureCelsius,
         currentMa = snap.battery.currentNowMa,
         voltageMv = snap.battery.voltageMv,
-        powerWatts = snap.battery.powerWatts
+        powerWatts = snap.battery.powerSignedWatts,
+        isCharging = snap.battery.isCharging
     )
 
     private fun appendSample(existing: List<MetricSample>, snap: SystemSnapshot): List<MetricSample> {
@@ -208,6 +346,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         if (selection.includeSafJunk) parts.add("Rác tạm")
         if (selection.includeSafApk) parts.add("APK")
         if (selection.includeSafResidual) parts.add("Rác thừa")
+        if (selection.includeSafLarge) parts.add("Tệp lớn")
         executeClean(selection, label = "Bộ nhớ (${parts.joinToString(" + ")})")
     }
 
@@ -255,7 +394,8 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
             val result = repository.performClean(
                 selection = selection,
                 safTreeUri = prefs.selectedSafUri,
-                safSummary = _uiState.value.snapshot.safSummary
+                safSummary = _uiState.value.snapshot.safSummary,
+                includeHiddenFiles = prefs.showHiddenFiles
             )
 
             val entry = CleanHistoryEntry(
@@ -265,8 +405,8 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 ramDeltaBytes = result.ramDeltaBytes
             )
             val (newTotal, newHistory) = preferencesStore.recordClean(entry, prefs.totalFreedBytes)
-            val freshSnapshot = repository.collectSnapshot(
-                safTreeUri = prefs.selectedSafUri,
+            val freshSnapshot = collectSnapshotWithPrefs(
+                prefs = prefs,
                 includeStorageScan = selection.anyStorageSelected,
                 includeSafScan = selection.anySafSelected,
                 previousSnapshot = _uiState.value.snapshot
@@ -347,6 +487,18 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun toggleSafLargeSelection() {
+        _uiState.update { state ->
+            val ids = state.snapshot.safSummary?.largeFilesBucket?.items?.map { it.id }?.toSet().orEmpty()
+            state.copy(
+                selection = state.selection.copy(
+                    includeSafLarge = !state.selection.includeSafLarge,
+                    excludedItemIds = state.selection.excludedItemIds - ids
+                )
+            )
+        }
+    }
+
     fun toggleCleanItem(category: CleanItemCategory, itemId: String) {
         _uiState.update { state ->
             val sel = state.selection
@@ -355,6 +507,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 CleanItemCategory.JUNK -> state.snapshot.safSummary?.junkBucket?.items.orEmpty()
                 CleanItemCategory.APK -> state.snapshot.safSummary?.apkBucket?.items.orEmpty()
                 CleanItemCategory.RESIDUAL -> state.snapshot.safSummary?.residualBucket?.items.orEmpty()
+                CleanItemCategory.LARGE -> state.snapshot.safSummary?.largeFilesBucket?.items.orEmpty()
             }
             val categoryIds = categoryItems.map { it.id }.toSet()
             val isCatChecked = when (category) {
@@ -362,6 +515,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 CleanItemCategory.JUNK -> sel.includeSafJunk
                 CleanItemCategory.APK -> sel.includeSafApk
                 CleanItemCategory.RESIDUAL -> sel.includeSafResidual
+                CleanItemCategory.LARGE -> sel.includeSafLarge
             }
 
             val nextChecked: Boolean
@@ -389,6 +543,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 CleanItemCategory.JUNK -> sel.copy(includeSafJunk = nextChecked, excludedItemIds = nextExcluded)
                 CleanItemCategory.APK -> sel.copy(includeSafApk = nextChecked, excludedItemIds = nextExcluded)
                 CleanItemCategory.RESIDUAL -> sel.copy(includeSafResidual = nextChecked, excludedItemIds = nextExcluded)
+                CleanItemCategory.LARGE -> sel.copy(includeSafLarge = nextChecked, excludedItemIds = nextExcluded)
             }
             state.copy(selection = nextSel)
         }
@@ -427,7 +582,8 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 selection = it.selection.copy(
                     includeSafJunk = false,
                     includeSafApk = false,
-                    includeSafResidual = false
+                    includeSafResidual = false,
+                    includeSafLarge = false
                 )
             )
         }
@@ -444,16 +600,35 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(preferences = it.preferences.copy(autoTrimCacheOnLaunch = enabled)) }
     }
 
-    fun setSmartAlertsEnabled(enabled: Boolean) {
-        preferencesStore.setSmartAlertsEnabled(enabled)
-        if (enabled) {
-            HealthCheckWorker.schedule(getApplication())
-        } else {
-            HealthCheckWorker.cancel(getApplication())
-        }
+    fun setShowHiddenFiles(enabled: Boolean) {
+        preferencesStore.setShowHiddenFiles(enabled)
         _uiState.update {
             it.copy(
-                preferences = it.preferences.copy(smartAlertsEnabled = enabled),
+                preferences = it.preferences.copy(showHiddenFiles = enabled),
+                snackMessage = if (enabled) {
+                    "Đã bật hiển thị tệp & thư mục ẩn khi quét"
+                } else {
+                    "Đã ẩn tệp & thư mục bắt đầu bằng dấu chấm"
+                }
+            )
+        }
+        if (!_uiState.value.preferences.selectedSafUri.isNullOrBlank()) {
+            refreshSnapshot(showSpinner = true, includeStorageScan = false, includeSafScan = true)
+        }
+    }
+
+    fun setSmartAlertsEnabled(enabled: Boolean) {
+        preferencesStore.setSmartAlertsEnabled(enabled)
+        _uiState.update {
+            val updated = it.preferences.copy(smartAlertsEnabled = enabled)
+            HealthCheckWorker.syncSchedule(
+                context = getApplication(),
+                smartAlertsEnabled = updated.smartAlertsEnabled,
+                chargeAlertEnabled = updated.chargeAlertEnabled,
+                weakChargerAlertEnabled = updated.weakChargerAlertEnabled
+            )
+            it.copy(
+                preferences = updated,
                 snackMessage = if (enabled) {
                     "Đã bật nhắc nhở kiểm tra định kỳ mỗi 3 giờ"
                 } else {
@@ -462,6 +637,271 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
             )
         }
     }
+
+    fun setChargeAlertEnabled(enabled: Boolean) {
+        preferencesStore.setChargeAlertEnabled(enabled)
+        _uiState.update {
+            val updated = it.preferences.copy(chargeAlertEnabled = enabled)
+            HealthCheckWorker.syncSchedule(
+                context = getApplication(),
+                smartAlertsEnabled = updated.smartAlertsEnabled,
+                chargeAlertEnabled = updated.chargeAlertEnabled,
+                weakChargerAlertEnabled = updated.weakChargerAlertEnabled
+            )
+            it.copy(
+                preferences = updated,
+                snackMessage = if (enabled) {
+                    "Sẽ nhắc rút sạc khi pin đạt ${updated.chargeAlertTargetPercent}%"
+                } else {
+                    null
+                }
+            )
+        }
+    }
+
+    fun setChargeAlertTarget(targetPercent: Int) {
+        preferencesStore.setChargeAlertTargetPercent(targetPercent)
+        _uiState.update {
+            it.copy(
+                preferences = it.preferences.copy(chargeAlertTargetPercent = targetPercent)
+            )
+        }
+    }
+
+    fun setWeakChargerAlertEnabled(enabled: Boolean) {
+        preferencesStore.setWeakChargerAlertEnabled(enabled)
+        _uiState.update {
+            val updated = it.preferences.copy(weakChargerAlertEnabled = enabled)
+            HealthCheckWorker.syncSchedule(
+                context = getApplication(),
+                smartAlertsEnabled = updated.smartAlertsEnabled,
+                chargeAlertEnabled = updated.chargeAlertEnabled,
+                weakChargerAlertEnabled = updated.weakChargerAlertEnabled
+            )
+            it.copy(
+                preferences = updated,
+                snackMessage = if (enabled) {
+                    "Đã bật cảnh báo khi sạc AC/USB dưới 2,5 W"
+                } else {
+                    null
+                }
+            )
+        }
+    }
+
+    fun refreshInstalledAppsCache() {
+        if (_uiState.value.appCacheState.isScanning) return
+        viewModelScope.launch {
+            val previousItemsMap = _uiState.value.appCacheState.items.associate { it.packageName to it.cacheBytes }
+            val hadPreviousScan = _uiState.value.appCacheState.lastScannedAtMs > 0L
+            _uiState.update {
+                it.copy(appCacheState = it.appCacheState.copy(isScanning = true))
+            }
+            val result = repository.scanInstalledAppsCache()
+            _uiState.update { state ->
+                val newItemsMap = result.items.associate { it.packageName to it.cacheBytes }
+                // Measure real cache drop when returning from Android App Info screen
+                val deltaFreed = if (hadPreviousScan && result.hasPermission) {
+                    var sum = 0L
+                    for ((pkg, prevBytes) in previousItemsMap) {
+                        val afterBytes = newItemsMap[pkg] ?: 0L
+                        if (prevBytes > afterBytes && (prevBytes - afterBytes) >= 64L * 1024L) {
+                            sum += (prevBytes - afterBytes)
+                        }
+                    }
+                    sum
+                } else {
+                    0L
+                }
+                val validPkgs = result.items.map { it.packageName }.toSet()
+                val shouldAutoCheck = state.selectedAppCachePackages.isEmpty() &&
+                    (!state.appCacheState.hasPermission && result.hasPermission || state.appCacheState.lastScannedAtMs == 0L)
+                val nextSelected = if (shouldAutoCheck) {
+                    validPkgs
+                } else {
+                    state.selectedAppCachePackages.intersect(validPkgs)
+                }
+                // Auto-skip apps whose cache is now practically empty (< 128 KB)
+                val nextQueue = state.pendingAppQueue.filter { pkg ->
+                    val b = newItemsMap[pkg] ?: 0L
+                    b >= 128L * 1024L
+                }
+                state.copy(
+                    appCacheState = result,
+                    selectedAppCachePackages = nextSelected,
+                    pendingAppQueue = nextQueue,
+                    sessionCacheFreedBytes = state.sessionCacheFreedBytes + deltaFreed
+                )
+            }
+        }
+    }
+
+    fun setAppCacheFilter(filter: AppCacheFilter) {
+        _uiState.update { it.copy(appCacheFilter = filter) }
+    }
+
+    fun toggleSelectAllAppCache() {
+        _uiState.update { state ->
+            val visible = state.appCacheState.items
+                .filter { it.cacheBytes >= state.appCacheFilter.minBytes }
+                .map { it.packageName }
+                .toSet()
+            val allSelected = visible.isNotEmpty() && visible.all { it in state.selectedAppCachePackages }
+            val next = if (allSelected) {
+                state.selectedAppCachePackages - visible
+            } else {
+                state.selectedAppCachePackages + visible
+            }
+            state.copy(selectedAppCachePackages = next)
+        }
+    }
+
+    fun toggleAppCachePackage(packageName: String) {
+        _uiState.update { state ->
+            val current = state.selectedAppCachePackages
+            val next = if (packageName in current) current - packageName else current + packageName
+            state.copy(selectedAppCachePackages = next)
+        }
+    }
+
+    fun startAppCacheQueue(): String? {
+        val state = _uiState.value
+        val ordered = state.appCacheState.items
+            .filter { it.cacheBytes >= state.appCacheFilter.minBytes && it.packageName in state.selectedAppCachePackages }
+            .map { it.packageName }
+        if (ordered.isEmpty()) return null
+        val first = ordered.first()
+        val remaining = ordered.drop(1)
+        _uiState.update { it.copy(pendingAppQueue = remaining) }
+        return first
+    }
+
+    fun popNextQueuedApp(): String? {
+        val queue = _uiState.value.pendingAppQueue
+        if (queue.isEmpty()) return null
+        val next = queue.first()
+        _uiState.update { it.copy(pendingAppQueue = queue.drop(1)) }
+        return next
+    }
+
+    fun cancelAppCacheQueue() {
+        _uiState.update { it.copy(pendingAppQueue = emptyList()) }
+    }
+
+    fun refreshTaskManager() {
+        if (_uiState.value.taskManagerState.isScanning) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(taskManagerState = it.taskManagerState.copy(isScanning = true))
+            }
+            val result = repository.scanRecentActiveApps()
+            _uiState.update { state ->
+                val stoppedSet = state.taskManagerState.items
+                    .filter { it.isStoppedByUser }
+                    .map { it.packageName }
+                    .toSet()
+                val merged = result.copy(
+                    sessionFreedRamBytes = state.taskManagerState.sessionFreedRamBytes,
+                    items = result.items.map { item ->
+                        if (item.packageName in stoppedSet && !item.isRecent) {
+                            item.copy(isStoppedByUser = true)
+                        } else {
+                            item
+                        }
+                    }
+                )
+                state.copy(taskManagerState = merged)
+            }
+        }
+    }
+
+    fun endTask(packageName: String, appLabel: String) {
+        if (_uiState.value.taskManagerState.isEndingTasks) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    taskManagerState = it.taskManagerState.copy(
+                        isEndingTasks = true,
+                        endingPackageName = packageName
+                    )
+                )
+            }
+            val delta = repository.endAppBackgroundTask(packageName)
+            val snap = collectSnapshotWithPrefs(
+                prefs = _uiState.value.preferences,
+                includeStorageScan = false,
+                includeSafScan = false,
+                previousSnapshot = _uiState.value.snapshot
+            )
+            val msg = if (delta > 128L * 1024L) {
+                "Đã dừng nền $appLabel (RAM +${FormatUtils.formatBytes(delta)})"
+            } else {
+                "Đã gửi lệnh dừng nền $appLabel"
+            }
+            _uiState.update { state ->
+                state.copy(
+                    snapshot = snap,
+                    taskManagerState = state.taskManagerState.copy(
+                        isEndingTasks = false,
+                        endingPackageName = null,
+                        sessionFreedRamBytes = state.taskManagerState.sessionFreedRamBytes + delta,
+                        items = state.taskManagerState.items.map { item ->
+                            if (item.packageName == packageName) item.copy(isStoppedByUser = true) else item
+                        }
+                    ),
+                    snackMessage = msg
+                )
+            }
+        }
+    }
+
+    fun endAllTasks() {
+        if (_uiState.value.taskManagerState.isEndingTasks) return
+        val pendingPkgs = _uiState.value.taskManagerState.items
+            .filter { !it.isStoppedByUser }
+            .map { it.packageName }
+        if (pendingPkgs.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    taskManagerState = it.taskManagerState.copy(
+                        isEndingTasks = true,
+                        endingPackageName = null
+                    )
+                )
+            }
+            val (count, delta) = repository.endAllBackgroundTasks(pendingPkgs)
+            val snap = collectSnapshotWithPrefs(
+                prefs = _uiState.value.preferences,
+                includeStorageScan = false,
+                includeSafScan = false,
+                previousSnapshot = _uiState.value.snapshot
+            )
+            val msg = if (delta > 128L * 1024L) {
+                "Đã dừng nền $count ứng dụng (RAM +${FormatUtils.formatBytes(delta)})"
+            } else {
+                "Đã gửi lệnh dừng nền cho $count ứng dụng"
+            }
+            _uiState.update { state ->
+                state.copy(
+                    snapshot = snap,
+                    taskManagerState = state.taskManagerState.copy(
+                        isEndingTasks = false,
+                        endingPackageName = null,
+                        sessionFreedRamBytes = state.taskManagerState.sessionFreedRamBytes + delta,
+                        items = state.taskManagerState.items.map { item ->
+                            if (item.packageName in pendingPkgs) item.copy(isStoppedByUser = true) else item
+                        }
+                    ),
+                    snackMessage = msg
+                )
+            }
+        }
+    }
+
+    fun buildUsageAccessIntent(): Intent = repository.createUsageAccessIntent()
+
+    fun buildAppDetailsIntent(packageName: String): Intent = repository.createAppDetailsIntent(packageName)
 
     fun showSnackMessage(message: String) {
         _uiState.update { it.copy(snackMessage = message) }
@@ -501,15 +941,29 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 if (!current.isCleaning && !current.isScanning) {
                     // Only re-scan internal storage & cache every 5th tick; NEVER walk SAF in timer loop
                     val doStorageRefresh = (tick % 5 == 0)
-                    val snap = repository.collectSnapshot(
-                        safTreeUri = current.preferences.selectedSafUri,
+                    val snap = collectSnapshotWithPrefs(
+                        prefs = current.preferences,
                         includeStorageScan = doStorageRefresh,
                         includeSafScan = false,
                         previousSnapshot = current.snapshot
                     )
+                    val batterySideEffects = persistBatterySideEffects(snap)
+                    val latestPrefs = _uiState.value.preferences
+                    HealthCheckWorker.checkAndPostChargeAlerts(
+                        context = getApplication(),
+                        prefs = preferencesStore,
+                        chargeAlertEnabled = latestPrefs.chargeAlertEnabled,
+                        chargeTargetPercent = latestPrefs.chargeAlertTargetPercent,
+                        weakChargerAlertEnabled = latestPrefs.weakChargerAlertEnabled,
+                        levelPercent = snap.battery.levelPercent,
+                        status = snap.battery.status,
+                        powerSource = snap.battery.powerSource,
+                        powerWatts = snap.battery.powerWatts
+                    )
                     _uiState.update { state ->
                         state.copy(
                             snapshot = snap,
+                            preferences = applyBatterySideEffects(state.preferences, batterySideEffects),
                             telemetrySamples = appendSample(state.telemetrySamples, snap)
                         )
                     }

@@ -21,8 +21,10 @@ import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.BatteryStd
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ElectricBolt
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Thermostat
 import androidx.compose.material3.HorizontalDivider
@@ -44,34 +46,35 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.FormatUtils
 import com.example.model.BatteryChargeStatus
+import com.example.model.BatteryHealthSample
 import com.example.model.BatteryHealthState
 import com.example.model.BatteryPowerSource
 import com.example.model.BatteryTelemetry
 import com.example.model.ChargeChartMode
 import com.example.model.MetricSample
 import com.example.model.SystemSnapshot
+import com.example.ui.components.BatteryHealthCard
 import com.example.ui.components.ChartBadge
 import com.example.ui.components.SparklineChartCard
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.TinhGonTheme
-import java.text.DecimalFormat
 import kotlin.math.roundToInt
-
-private val voltFormat = DecimalFormat("0.00")
-private val wattFormat = DecimalFormat("0.0")
-private val tempFormat = DecimalFormat("0.0")
 
 @Composable
 fun MonitorScreen(
     snapshot: SystemSnapshot,
     samples: List<MetricSample>,
+    batteryHealthHistory: List<BatteryHealthSample> = emptyList(),
     chargeChartMode: ChargeChartMode,
     onSelectChargeChartMode: (ChargeChartMode) -> Unit,
+    onSaveDesignCapacityMah: (Int?) -> Unit,
+    onResetBatteryCalibration: () -> Unit,
     onResetCharts: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -162,20 +165,26 @@ fun MonitorScreen(
                 warningLabel = stringResource(R.string.monitor_spike_temp),
                 minAxisFloor = 22f,
                 maxAxisCeil = 45f,
-                formatValue = { tempFormat.format(it) },
+                formatValue = { FormatUtils.formatTemp(it).removeSuffix("°C") },
                 modifier = Modifier.testTag("temp_sparkline_card")
             )
         }
 
-        // Charging Current (mA) / Power (W) Chart
+        // Charging Current (mA) / Power (W) Chart (signed: + charging, - discharging)
         item(key = "charge_chart") {
             val isPower = chargeChartMode == ChargeChartMode.POWER_W
             val values = if (isPower) powerValues else currentValues
             val unstableLabel = stringResource(R.string.monitor_charge_unstable)
             val weakLabel = stringResource(R.string.monitor_charge_weak)
             val stableLabel = stringResource(R.string.monitor_charge_stable)
+            // Use only the latest contiguous charging streak so plugging in right after discharge never triggers a false spike
+            val recentChargingValues = remember(samples, isPower) {
+                val streak = samples.takeLastWhile { it.isCharging == true }
+                if (isPower) streak.mapNotNull { it.powerWatts }
+                else streak.mapNotNull { it.currentMa?.toFloat() }
+            }
             val chargeBadge = remember(
-                values,
+                recentChargingValues,
                 isPower,
                 snapshot.battery.isCharging,
                 snapshot.battery.powerSource,
@@ -184,18 +193,18 @@ fun MonitorScreen(
                 weakLabel,
                 stableLabel
             ) {
-                if (!snapshot.battery.isCharging || values.size < 3) return@remember null
-                val recent = values.takeLast(8)
+                if (!snapshot.battery.isCharging || recentChargingValues.size < 3) return@remember null
+                val recent = recentChargingValues.takeLast(8)
                 val spread = (recent.maxOrNull() ?: 0f) - (recent.minOrNull() ?: 0f)
                 val avg = recent.average().toFloat()
                 when {
-                    isPower && spread >= 2.2f -> ChartBadge(
+                    isPower && spread >= 2.5f -> ChartBadge(
                         text = unstableLabel,
                         color = semantic.heavy,
                         containerColor = semantic.heavyContainer,
                         showWarningIcon = true
                     )
-                    !isPower && spread >= 450f -> ChartBadge(
+                    !isPower && spread >= 500f -> ChartBadge(
                         text = unstableLabel,
                         color = semantic.heavy,
                         containerColor = semantic.heavyContainer,
@@ -224,10 +233,10 @@ fun MonitorScreen(
                 accentColor = if (snapshot.battery.isCharging) semantic.healthy else semantic.cpuAccent,
                 accentContainer = if (snapshot.battery.isCharging) semantic.healthyContainer else semantic.cpuContainer,
                 warningThreshold = null,
-                minAxisFloor = if (isPower) 0f else -500f,
+                minAxisFloor = if (isPower) -6f else -600f,
                 maxAxisCeil = if (isPower) 15f else 1500f,
                 formatValue = { v ->
-                    if (isPower) wattFormat.format(v)
+                    if (isPower) FormatUtils.formatWattsValue(v, signed = true)
                     else {
                         val iv = v.roundToInt()
                         if (iv > 0) "+$iv" else "$iv"
@@ -235,6 +244,7 @@ fun MonitorScreen(
                 },
                 emptyHint = stringResource(R.string.monitor_charge_empty),
                 customBadge = chargeBadge,
+                compareByMagnitudeWhenNegative = true,
                 extraControls = {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -271,6 +281,55 @@ fun MonitorScreen(
         // Battery Hero & 2x2 Voltage/Current/Power/Temp Grid
         item(key = "battery_card") {
             BatteryDetailCard(battery = snapshot.battery)
+        }
+
+        // Battery Health, Wear %, Confidence & Manual Design Capacity Calibration Card
+        item(key = "battery_health_card") {
+            BatteryHealthCard(
+                battery = snapshot.battery,
+                onSaveDesignCapacityMah = onSaveDesignCapacityMah,
+                onResetCalibration = onResetBatteryCalibration
+            )
+        }
+
+        // Daily Battery Health History Trend Chart (max 30 days)
+        item(key = "battery_health_history_chart") {
+            val usePercent = remember(batteryHealthHistory) {
+                batteryHealthHistory.any { it.healthPercent != null }
+            }
+            val historyValues = remember(batteryHealthHistory, usePercent) {
+                if (usePercent) {
+                    batteryHealthHistory.mapNotNull { it.healthPercent?.toFloat() }
+                } else {
+                    batteryHealthHistory.map { it.estimatedFullMah.toFloat() }
+                }
+            }
+            val daysLabel = stringResource(R.string.monitor_health_days_fmt, batteryHealthHistory.size)
+            val healthBadge = if (batteryHealthHistory.isNotEmpty()) {
+                ChartBadge(
+                    text = daysLabel,
+                    color = semantic.healthy,
+                    containerColor = semantic.healthyContainer,
+                    showWarningIcon = false
+                )
+            } else {
+                null
+            }
+            SparklineChartCard(
+                icon = Icons.Rounded.HealthAndSafety,
+                title = stringResource(R.string.monitor_health_history_title),
+                values = historyValues,
+                unitSuffix = if (usePercent) "%" else " mAh",
+                accentColor = semantic.healthy,
+                accentContainer = semantic.healthyContainer,
+                warningThreshold = null,
+                minAxisFloor = if (usePercent) 60f else 1500f,
+                maxAxisCeil = if (usePercent) 100f else 5000f,
+                formatValue = { it.roundToInt().toString() },
+                emptyHint = stringResource(R.string.monitor_health_history_empty),
+                customBadge = healthBadge,
+                modifier = Modifier.testTag("battery_health_history_card")
+            )
         }
 
         item(key = "monitor_bottom_spacer") {
@@ -326,23 +385,29 @@ private fun BatteryDetailCard(battery: BatteryTelemetry) {
         else -> Icons.Rounded.BatteryStd
     }
 
-    val voltageText = battery.voltageMv?.let { "${voltFormat.format(it / 1000f)} V" } ?: "--"
+    val voltageText = FormatUtils.formatVoltageMv(battery.voltageMv)
     val voltageSub = battery.voltageMv?.let { "$it mV" } ?: "Không có dữ liệu"
 
-    val currentText = battery.currentNowMa?.let { ma ->
-        if (ma > 0) "+$ma mA" else "$ma mA"
-    } ?: "--"
+    val currentText = FormatUtils.formatCurrentMa(battery.currentNowMa)
     val currentSub = when {
         battery.currentNowMa == null -> "Thiết bị chưa hỗ trợ"
+        battery.currentSmoothedMa != null -> stringResource(
+            R.string.battery_metric_current_smoothed_sub,
+            FormatUtils.formatCurrentMa(battery.currentSmoothedMa)
+        )
         battery.currentNowMa > 0 -> "Dòng nạp vào"
         else -> "Dòng tiêu thụ ra"
     }
 
-    val powerText = battery.powerWatts?.let { "${wattFormat.format(it)} W" } ?: "--"
-    val powerSub = if (battery.powerWatts != null) {
-        if (battery.isCharging) "Công suất sạc" else "Công suất xả"
-    } else {
-        "Cần cảm biến mA"
+    val powerText = FormatUtils.formatWatts(battery.powerSignedWatts, signed = true)
+    val powerSub = when {
+        battery.powerSignedWatts == null -> "Cần cảm biến mA"
+        battery.powerSmoothedWatts != null -> stringResource(
+            R.string.battery_metric_power_smoothed,
+            FormatUtils.formatWatts(battery.powerSmoothedWatts, signed = true)
+        )
+        battery.isCharging -> "Công suất sạc"
+        else -> "Công suất xả"
     }
 
     val tempText = FormatUtils.formatTemp(battery.temperatureCelsius)
@@ -431,6 +496,115 @@ private fun BatteryDetailCard(battery: BatteryTelemetry) {
                     trackColor = semantic.trackBackground,
                     strokeCap = StrokeCap.Round
                 )
+
+                val estimateText = when {
+                    battery.etaIsStabilizing -> stringResource(R.string.battery_estimate_unavailable)
+                    battery.status == BatteryChargeStatus.CHARGING &&
+                        battery.estimatedMinutesToFull != null &&
+                        battery.estimatedFullAtMs != null ->
+                        stringResource(
+                            R.string.battery_estimate_to_full,
+                            FormatUtils.formatDurationMinutesVi(battery.estimatedMinutesToFull),
+                            FormatUtils.formatClockTime(battery.estimatedFullAtMs)
+                        )
+                    battery.status == BatteryChargeStatus.DISCHARGING && battery.estimatedMinutesRemaining != null ->
+                        stringResource(
+                            R.string.battery_estimate_remaining,
+                            FormatUtils.formatDurationMinutesVi(battery.estimatedMinutesRemaining)
+                        )
+                    else -> null
+                }
+                if (estimateText != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.testTag("battery_estimate_row")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Schedule,
+                                contentDescription = null,
+                                tint = batteryAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = estimateText,
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (battery.status == BatteryChargeStatus.CHARGING && battery.estimatedMinutesTo80 != null) {
+                            Text(
+                                text = stringResource(
+                                    R.string.battery_estimate_to_80,
+                                    FormatUtils.formatDurationMinutesVi(battery.estimatedMinutesTo80)
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 22.dp)
+                            )
+                        }
+                        if (battery.status == BatteryChargeStatus.DISCHARGING &&
+                            !battery.etaIsStabilizing &&
+                            battery.drainPercentPerHour != null
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.battery_estimate_remaining_hint,
+                                    FormatUtils.formatPercentPerHour(battery.drainPercentPerHour)
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(start = 22.dp)
+                            )
+                        }
+                    }
+                }
+
+                val activeSession = battery.activeChargeSession
+                if (battery.status == BatteryChargeStatus.CHARGING && activeSession != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("active_charge_session_banner"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = semantic.healthyContainer
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.battery_session_title),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                color = semantic.healthy
+                            )
+                            Text(
+                                text = stringResource(
+                                    R.string.battery_session_summary_fmt,
+                                    activeSession.startPercent,
+                                    activeSession.currentPercent,
+                                    activeSession.deltaPercent,
+                                    activeSession.deliveredMah,
+                                    activeSession.avgCurrentMa
+                                ),
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            if (activeSession.deltaPercent < 15) {
+                                Text(
+                                    text = stringResource(R.string.battery_session_hint),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -502,8 +676,13 @@ private fun BatteryDetailCard(battery: BatteryTelemetry) {
                 BatterySpecRow(stringResource(R.string.battery_metric_source), stringResource(sourceRes))
                 HorizontalDivider(color = semantic.cardBorder)
                 BatterySpecRow(
-                    stringResource(R.string.battery_metric_current_avg),
-                    battery.currentAverageMa?.let { ma -> if (ma > 0) "+$ma mA" else "$ma mA" } ?: "--"
+                    stringResource(R.string.battery_metric_current_smoothed),
+                    FormatUtils.formatCurrentMa(battery.currentSmoothedMa)
+                )
+                HorizontalDivider(color = semantic.cardBorder)
+                BatterySpecRow(
+                    stringResource(R.string.battery_metric_current_avg_os),
+                    FormatUtils.formatCurrentMa(battery.currentAverageMa)
                 )
                 HorizontalDivider(color = semantic.cardBorder)
                 BatterySpecRow(
@@ -651,15 +830,21 @@ private fun BatterySpecRow(label: String, value: String) {
         Text(
             text = label,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
         )
+        Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = value,
             style = MaterialTheme.typography.bodySmall.copy(
                 fontFamily = JetBrainsMono,
                 fontWeight = FontWeight.SemiBold
             ),
-            color = MaterialTheme.colorScheme.onSurface
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.End,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
         )
     }
 }

@@ -21,12 +21,12 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ShowChart
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
 import androidx.compose.material.icons.outlined.CleaningServices
-import androidx.compose.material.icons.outlined.ShowChart
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
@@ -110,8 +110,8 @@ private val Destinations = listOf(
     NavDestination(
         tab = AppTab.MONITOR,
         labelRes = R.string.nav_monitor,
-        selectedIcon = Icons.Rounded.ShowChart,
-        unselectedIcon = Icons.Outlined.ShowChart,
+        selectedIcon = Icons.AutoMirrored.Rounded.ShowChart,
+        unselectedIcon = Icons.AutoMirrored.Outlined.ShowChart,
         testTag = "nav_monitor"
     ),
     NavDestination(
@@ -167,15 +167,21 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
         viewModel.selectTab(AppTab.DASHBOARD)
     }
 
-    val openShortcut: (SystemShortcutType) -> Unit = { type ->
+    val openIntentSafe: (android.content.Intent) -> Unit = { intent ->
         try {
-            context.startActivity(viewModel.buildShortcutIntent(type))
+            context.startActivity(intent)
         } catch (_: ActivityNotFoundException) {
             scope.launch { snackbarHostState.showSnackbar(shortcutUnavailableMsg) }
         } catch (_: Exception) {
             scope.launch { snackbarHostState.showSnackbar(shortcutUnavailableMsg) }
         }
     }
+
+    val openShortcut: (SystemShortcutType) -> Unit = { type ->
+        openIntentSafe(viewModel.buildShortcutIntent(type))
+    }
+
+    val queueDoneMsg = stringResource(R.string.app_cache_queue_done)
 
     BoxWithConstraints(
         modifier = Modifier
@@ -288,8 +294,11 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                 AppTab.MONITOR -> MonitorScreen(
                                     snapshot = state.snapshot,
                                     samples = state.telemetrySamples,
+                                    batteryHealthHistory = state.preferences.batteryHealthHistory,
                                     chargeChartMode = state.chargeChartMode,
                                     onSelectChargeChartMode = viewModel::setChargeChartMode,
+                                    onSaveDesignCapacityMah = viewModel::setCustomDesignCapacityMah,
+                                    onResetBatteryCalibration = viewModel::resetBatteryCalibration,
                                     onResetCharts = viewModel::clearTelemetrySamples
                                 )
 
@@ -297,18 +306,54 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                     snapshot = state.snapshot,
                                     selection = state.selection,
                                     hasSafFolder = !state.preferences.selectedSafUri.isNullOrBlank(),
+                                    showHiddenFiles = state.preferences.showHiddenFiles,
                                     ultraLiteMode = state.preferences.ultraLiteMode,
                                     isCleaning = state.isCleaning,
+                                    appCacheState = state.appCacheState,
+                                    appCacheFilter = state.appCacheFilter,
+                                    selectedAppCachePackages = state.selectedAppCachePackages,
+                                    pendingAppQueue = state.pendingAppQueue,
+                                    sessionCacheFreedBytes = state.sessionCacheFreedBytes,
+                                    taskManagerState = state.taskManagerState,
                                     onToggleAppCache = viewModel::toggleAppCacheSelection,
                                     onToggleSafJunk = viewModel::toggleSafJunkSelection,
                                     onToggleSafApk = viewModel::toggleSafApkSelection,
                                     onToggleSafResidual = viewModel::toggleSafResidualSelection,
+                                    onToggleSafLarge = viewModel::toggleSafLargeSelection,
+                                    onToggleShowHiddenFiles = viewModel::setShowHiddenFiles,
                                     onToggleCleanItem = viewModel::toggleCleanItem,
                                     onSafFolderPicked = viewModel::onSafFolderPicked,
                                     onClearSafFolder = viewModel::clearSafFolder,
                                     onCleanStorageOnly = viewModel::runStorageClean,
                                     onBoostRamOnly = { viewModel.runTargetedClean(includeRam = true) },
                                     onOptimizeCpuOnly = { viewModel.runTargetedClean(includeCpu = true) },
+                                    onOpenUsageAccess = { openIntentSafe(viewModel.buildUsageAccessIntent()) },
+                                    onOpenSystemStorage = { openShortcut(SystemShortcutType.STORAGE) },
+                                    onRescanAppCache = viewModel::refreshInstalledAppsCache,
+                                    onSelectAppCacheFilter = viewModel::setAppCacheFilter,
+                                    onToggleSelectAllAppCache = viewModel::toggleSelectAllAppCache,
+                                    onToggleAppCachePackage = viewModel::toggleAppCachePackage,
+                                    onStartAppCacheQueue = {
+                                        val firstPkg = viewModel.startAppCacheQueue()
+                                        if (firstPkg != null) {
+                                            openIntentSafe(viewModel.buildAppDetailsIntent(firstPkg))
+                                        }
+                                    },
+                                    onOpenNextQueuedApp = {
+                                        val nextPkg = viewModel.popNextQueuedApp()
+                                        if (nextPkg != null) {
+                                            openIntentSafe(viewModel.buildAppDetailsIntent(nextPkg))
+                                        } else {
+                                            viewModel.showSnackMessage(queueDoneMsg)
+                                        }
+                                    },
+                                    onCancelAppCacheQueue = viewModel::cancelAppCacheQueue,
+                                    onOpenSingleAppInfo = { pkg ->
+                                        openIntentSafe(viewModel.buildAppDetailsIntent(pkg))
+                                    },
+                                    onRefreshTaskManager = viewModel::refreshTaskManager,
+                                    onEndTask = viewModel::endTask,
+                                    onEndAllTasks = viewModel::endAllTasks,
                                     onOpenShortcut = openShortcut
                                 )
 
@@ -318,6 +363,9 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                     onToggleUltraLite = viewModel::setUltraLiteMode,
                                     onToggleAutoTrim = viewModel::setAutoTrimOnLaunch,
                                     onToggleSmartAlerts = viewModel::setSmartAlertsEnabled,
+                                    onToggleChargeAlert = viewModel::setChargeAlertEnabled,
+                                    onSelectChargeTarget = viewModel::setChargeAlertTarget,
+                                    onToggleWeakChargerAlert = viewModel::setWeakChargerAlertEnabled,
                                     onShowMessage = viewModel::showSnackMessage,
                                     onSelectTheme = viewModel::setThemeMode,
                                     onClearHistory = viewModel::clearHistory

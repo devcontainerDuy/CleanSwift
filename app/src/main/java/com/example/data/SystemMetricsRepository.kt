@@ -1,9 +1,13 @@
 package com.example.data
 
 import android.app.ActivityManager
+import android.app.AppOpsManager
+import android.app.usage.StorageStatsManager
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
@@ -13,8 +17,12 @@ import android.os.PowerManager
 import android.os.Process
 import android.os.StatFs
 import android.os.SystemClock
+import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.Settings
+import com.example.model.AppCacheItem
+import com.example.model.AppCacheScanState
+import com.example.model.BatteryChargeSession
 import com.example.model.BatteryChargeStatus
 import com.example.model.BatteryHealthState
 import com.example.model.BatteryPowerSource
@@ -23,8 +31,10 @@ import com.example.model.CleanItem
 import com.example.model.CleanResult
 import com.example.model.CleanSelection
 import com.example.model.CpuReadSource
+import com.example.model.RunningAppProcessItem
 import com.example.model.SafCategoryBucket
 import com.example.model.SafScanSummary
+import com.example.model.TaskManagerState
 import com.example.model.SystemSnapshot
 import com.example.model.ThermalLevel
 import kotlinx.coroutines.Dispatchers
@@ -64,6 +74,25 @@ class SystemMetricsRepository(private val context: Context) {
     private var cachedSysfsFullCapacityMah: Int? = null
     private var cachedSysfsFullCapacityAtMs: Long = 0L
 
+    // Stateful battery smoothing & Coulomb-counting charge session tracker
+    private val currentSmoother = RollingCurrentSmoother(maxWindowSize = 10)
+    private val chargeSessionTracker = ChargeSessionTracker()
+    @Volatile private var detectedCurrentUnitIsMicroAmps: Boolean? = null
+    @Volatile private var pendingFinalizedChargeSession: BatteryChargeSession? = null
+
+    fun getDetectedCurrentUnitIsMicroAmps(): Boolean? = detectedCurrentUnitIsMicroAmps
+
+    fun consumeFinalizedChargeSession(): BatteryChargeSession? {
+        val session = pendingFinalizedChargeSession
+        pendingFinalizedChargeSession = null
+        return session
+    }
+
+    fun resetBatteryCalibrationState() {
+        chargeSessionTracker.reset()
+        pendingFinalizedChargeSession = null
+    }
+
     private val cpuCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
 
     fun isLowRamHardware(): Boolean {
@@ -76,8 +105,15 @@ class SystemMetricsRepository(private val context: Context) {
         safTreeUri: String?,
         includeStorageScan: Boolean = true,
         includeSafScan: Boolean = false,
+        includeHiddenFiles: Boolean = false,
+        customDesignCapacityMah: Int? = null,
+        calibratedSessions: List<BatteryChargeSession> = emptyList(),
+        knownCurrentUnitIsMicroAmps: Boolean? = null,
         previousSnapshot: SystemSnapshot? = null
     ): SystemSnapshot = withContext(Dispatchers.IO) {
+        if (detectedCurrentUnitIsMicroAmps == null && knownCurrentUnitIsMicroAmps != null) {
+            detectedCurrentUnitIsMicroAmps = knownCurrentUnitIsMicroAmps
+        }
         val memInfo = ActivityManager.MemoryInfo()
         activityManager.getMemoryInfo(memInfo)
 
@@ -98,15 +134,20 @@ class SystemMetricsRepository(private val context: Context) {
         }
 
         val cpuReading = readCpuLoad()
-        val battery = readBatteryTelemetry()
+        val battery = readBatteryTelemetry(
+            customDesignCapacityMah = customDesignCapacityMah,
+            calibratedSessions = calibratedSessions
+        )
         val tempCelsius = battery.temperatureCelsius
         val thermalLevel = readThermalLevel(tempCelsius)
         val appRamBytes = readOwnAppMemoryBytes()
 
         val safSummary = when {
             safTreeUri.isNullOrBlank() -> null
-            includeSafScan -> scanSafFolderForJunk(safTreeUri)
-            else -> previousSnapshot?.safSummary?.takeIf { it.treeUri == safTreeUri }
+            includeSafScan -> scanSafFolderForJunk(safTreeUri, includeHiddenFiles)
+            else -> previousSnapshot?.safSummary?.takeIf {
+                it.treeUri == safTreeUri && it.includesHidden == includeHiddenFiles
+            }
         }
 
         val isLowRam = activityManager.isLowRamDevice || memInfo.totalMem <= LOW_RAM_BYTES_CUTOFF
@@ -158,7 +199,8 @@ class SystemMetricsRepository(private val context: Context) {
     suspend fun performClean(
         selection: CleanSelection,
         safTreeUri: String?,
-        safSummary: SafScanSummary?
+        safSummary: SafScanSummary?,
+        includeHiddenFiles: Boolean = false
     ): CleanResult = withContext(Dispatchers.IO) {
         val didStorage = selection.anyStorageSelected
         val didRam = selection.includeRamBoost
@@ -180,12 +222,13 @@ class SystemMetricsRepository(private val context: Context) {
         }
 
         if (selection.anySafSelected && !safTreeUri.isNullOrBlank()) {
-            val summary = safSummary ?: scanSafFolderForJunk(safTreeUri)
+            val summary = safSummary ?: scanSafFolderForJunk(safTreeUri, includeHiddenFiles)
             if (summary != null) {
                 val bucketsToDelete = buildList {
                     if (selection.includeSafJunk) add(summary.junkBucket)
                     if (selection.includeSafApk) add(summary.apkBucket)
                     if (selection.includeSafResidual) add(summary.residualBucket)
+                    if (selection.includeSafLarge) add(summary.largeFilesBucket)
                 }
                 for (bucket in bucketsToDelete) {
                     if (bucket.docUris.isNotEmpty()) {
@@ -615,11 +658,15 @@ class SystemMetricsRepository(private val context: Context) {
         }
     }
 
-    private fun readBatteryTelemetry(): BatteryTelemetry {
+    private fun readBatteryTelemetry(
+        customDesignCapacityMah: Int?,
+        calibratedSessions: List<BatteryChargeSession>
+    ): BatteryTelemetry {
         return try {
             val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             if (intent == null) return BatteryTelemetry()
 
+            val nowMs = System.currentTimeMillis()
             val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
             val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
             val levelPercent = if (level >= 0 && scale > 0) {
@@ -681,34 +728,121 @@ class SystemMetricsRepository(private val context: Context) {
 
             val currentNowMa = readNormalizedCurrentMa(
                 property = BatteryManager.BATTERY_PROPERTY_CURRENT_NOW,
-                status = status
+                status = status,
+                voltageMv = voltageMv
             )
-            val currentAvgMa = readNormalizedCurrentMa(
+            val currentAvgRawMa = readNormalizedCurrentMa(
                 property = BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE,
-                status = status
+                status = status,
+                voltageMv = voltageMv
             )
 
-            val powerWatts = if (voltageMv != null && currentNowMa != null) {
-                (voltageMv.toFloat() * kotlin.math.abs(currentNowMa).toFloat()) / 1_000_000f
-            } else {
-                null
+            val smoothedFromWindow = currentSmoother.addAndSmooth(currentNowMa, status)
+            // Prefer trimmed rolling average once we have ≥2 samples; blend OEM current_average if sane
+            val currentSmoothedMa = when {
+                smoothedFromWindow != null && currentAvgRawMa != null -> {
+                    val ratio = kotlin.math.abs(currentAvgRawMa).toFloat() /
+                        kotlin.math.abs(smoothedFromWindow).coerceAtLeast(1).toFloat()
+                    if (ratio in 0.4f..2.2f && currentSmoother.sampleCount() < 5) {
+                        ((smoothedFromWindow + currentAvgRawMa) / 2f).roundToInt()
+                    } else {
+                        smoothedFromWindow
+                    }
+                }
+                else -> smoothedFromWindow ?: currentAvgRawMa
             }
+
+            val powerSignedWatts = BatteryAnalytics.computeSignedPowerWatts(voltageMv, currentNowMa)
+            val powerWatts = powerSignedWatts?.let { kotlin.math.abs(it) }
+            val powerSmoothedWatts = BatteryAnalytics.computeSignedPowerWatts(voltageMv, currentSmoothedMa)
 
             val chargeCounterMah = batteryManager?.let { bm ->
                 val rawCounter = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
                 if (rawCounter != Int.MIN_VALUE && rawCounter > 0) rawCounter / 1000 else null
             }
 
-            val designCapacityMah = readCachedDesignCapacityMah()
-            val (estimatedFullMah, sourceLabel) = resolveEstimatedFullCapacity(
-                designCapacityMah = designCapacityMah,
+            // Track live charging session for Coulomb-counting capacity calibration
+            val sessionUpdate = chargeSessionTracker.update(
+                nowMs = nowMs,
+                status = status,
+                levelPercent = levelPercent,
+                chargeCounterMah = chargeCounterMah,
+                chargeCurrentMa = currentSmoothedMa ?: currentNowMa
+            )
+            val updatedSessions = if (sessionUpdate.finalizedSession != null) {
+                pendingFinalizedChargeSession = sessionUpdate.finalizedSession
+                (calibratedSessions + sessionUpdate.finalizedSession).takeLast(10)
+            } else {
+                calibratedSessions
+            }
+
+            val autoDesignCapacityMah = readCachedDesignCapacityMah()
+            val effectiveDesignMah = customDesignCapacityMah?.takeIf { it in 800..25_000 } ?: autoDesignCapacityMah
+            val isDesignCustom = customDesignCapacityMah != null && customDesignCapacityMah in 800..25_000
+
+            val sysfsFullMah = readCachedSysfsFullCapacityMah()
+            val capacityEstimate = BatteryAnalytics.resolveCapacityEstimate(
+                designCapacityMah = effectiveDesignMah,
+                sysfsFullMah = sysfsFullMah,
                 chargeCounterMah = chargeCounterMah,
                 levelPercent = levelPercent,
-                status = status
+                status = status,
+                calibratedSessions = updatedSessions
             )
-            val estimatedHealthPct = if (designCapacityMah != null && estimatedFullMah != null && designCapacityMah > 0) {
-                val pct = ((estimatedFullMah.toFloat() / designCapacityMah.toFloat()) * 100f).roundToInt()
-                if (pct in 35..115) pct.coerceAtMost(100) else null
+
+            // Cross-check full capacity for ETA (avoid using dual-cell half-capacity against full design)
+            val fullCapacityForEstimate = if (capacityEstimate.dualCellSuspected) {
+                effectiveDesignMah ?: capacityEstimate.fullMah
+            } else {
+                capacityEstimate.fullMah ?: effectiveDesignMah
+            }
+
+            // Wait for at least 2 samples when discharging/charging so ETA doesn't jump wildly on tick 1
+            val effectiveCurrentForEta = currentSmoothedMa ?: currentAvgRawMa ?: currentNowMa
+            val etaIsStabilizing = (status == BatteryChargeStatus.CHARGING || status == BatteryChargeStatus.DISCHARGING) &&
+                currentSmoother.sampleCount() < 2 &&
+                currentAvgRawMa == null
+
+            val estimatedMinutesToFull = if (status == BatteryChargeStatus.CHARGING && levelPercent in 0..99 && !etaIsStabilizing) {
+                BatteryAnalytics.estimateMinutesToTargetCcCv(
+                    levelPercent = levelPercent,
+                    targetPercent = 100,
+                    fullCapacityMah = fullCapacityForEstimate,
+                    chargeCurrentMa = effectiveCurrentForEta
+                )
+            } else {
+                null
+            }
+
+            val estimatedMinutesTo80 = if (status == BatteryChargeStatus.CHARGING && levelPercent in 0..79 && !etaIsStabilizing) {
+                BatteryAnalytics.estimateMinutesToTargetCcCv(
+                    levelPercent = levelPercent,
+                    targetPercent = 80,
+                    fullCapacityMah = fullCapacityForEstimate,
+                    chargeCurrentMa = effectiveCurrentForEta
+                )
+            } else {
+                null
+            }
+
+            val estimatedFullAtMs = estimatedMinutesToFull?.let { nowMs + it * 60_000L }
+
+            val estimatedMinutesRemaining = if (status == BatteryChargeStatus.DISCHARGING && levelPercent > 0 && !etaIsStabilizing) {
+                BatteryAnalytics.estimateMinutesRemaining(
+                    levelPercent = levelPercent,
+                    fullCapacityMah = fullCapacityForEstimate,
+                    chargeCounterMah = chargeCounterMah,
+                    dischargeCurrentMa = effectiveCurrentForEta
+                )
+            } else {
+                null
+            }
+
+            val drainPercentPerHour = if (status == BatteryChargeStatus.DISCHARGING && !etaIsStabilizing) {
+                BatteryAnalytics.estimateDrainPercentPerHour(
+                    fullCapacityMah = fullCapacityForEstimate,
+                    dischargeCurrentMa = effectiveCurrentForEta
+                )
             } else {
                 null
             }
@@ -721,13 +855,29 @@ class SystemMetricsRepository(private val context: Context) {
                 temperatureCelsius = tempC,
                 voltageMv = voltageMv,
                 currentNowMa = currentNowMa,
-                currentAverageMa = currentAvgMa,
+                currentAverageMa = currentAvgRawMa,
+                currentSmoothedMa = currentSmoothedMa,
                 powerWatts = powerWatts,
+                powerSignedWatts = powerSignedWatts,
+                powerSmoothedWatts = powerSmoothedWatts,
                 chargeCounterMah = chargeCounterMah,
-                maxDesignCapacityMah = designCapacityMah,
-                estimatedFullCapacityMah = estimatedFullMah,
-                estimatedHealthPercent = estimatedHealthPct,
-                capacitySourceLabel = sourceLabel,
+                maxDesignCapacityMah = effectiveDesignMah,
+                autoDetectedDesignCapacityMah = autoDesignCapacityMah,
+                isDesignCapacityCustom = isDesignCustom,
+                estimatedFullCapacityMah = capacityEstimate.fullMah,
+                estimatedHealthPercent = capacityEstimate.healthPercent,
+                estimatedWearPercent = capacityEstimate.wearPercent,
+                estimatedMinutesToFull = estimatedMinutesToFull,
+                estimatedMinutesTo80 = estimatedMinutesTo80,
+                estimatedFullAtMs = estimatedFullAtMs,
+                estimatedMinutesRemaining = estimatedMinutesRemaining,
+                drainPercentPerHour = drainPercentPerHour,
+                etaIsStabilizing = etaIsStabilizing,
+                healthConfidence = capacityEstimate.confidence,
+                dualCellSuspected = capacityEstimate.dualCellSuspected,
+                calibratedSessionCount = updatedSessions.count { it.deltaPercent >= 15 },
+                activeChargeSession = sessionUpdate.activeSession,
+                capacitySourceLabel = capacityEstimate.sourceLabel,
                 technology = technology,
                 isCharging = isCharging
             )
@@ -778,36 +928,6 @@ class SystemMetricsRepository(private val context: Context) {
         return sysfsFull
     }
 
-    private fun resolveEstimatedFullCapacity(
-        designCapacityMah: Int?,
-        chargeCounterMah: Int?,
-        levelPercent: Int,
-        status: BatteryChargeStatus
-    ): Pair<Int?, String> {
-        val sysfsFull = readCachedSysfsFullCapacityMah()
-        if (sysfsFull != null) {
-            return sysfsFull to "Cảm biến hệ thống"
-        }
-
-        if (chargeCounterMah != null) {
-            if (status == BatteryChargeStatus.FULL && chargeCounterMah in 800..25_000) {
-                return chargeCounterMah to "Đo trực tiếp khi đầy"
-            }
-            if (levelPercent >= 25) {
-                val est = (chargeCounterMah.toFloat() / (levelPercent / 100f)).roundToInt()
-                if (est in 800..25_000) {
-                    return est to "Ước tính từ mAh/$levelPercent%"
-                }
-            }
-        }
-
-        return if (designCapacityMah != null) {
-            null to "Thiết kế nhà sản xuất"
-        } else {
-            null to ""
-        }
-    }
-
     private fun readCapacityFromSysfs(vararg paths: String): Int? {
         for (path in paths) {
             val file = File(path)
@@ -820,18 +940,23 @@ class SystemMetricsRepository(private val context: Context) {
         return null
     }
 
-    private fun readNormalizedCurrentMa(property: Int, status: BatteryChargeStatus): Int? {
+    private fun readNormalizedCurrentMa(
+        property: Int,
+        status: BatteryChargeStatus,
+        voltageMv: Int?
+    ): Int? {
         val bm = batteryManager ?: return null
         val raw = runCatching { bm.getIntProperty(property) }.getOrNull() ?: return null
-        if (raw == Int.MIN_VALUE || raw == 0) return null
-        // Android standard is microamperes (µA); some OEM kernels report milliamperes (mA)
-        val rawMa = if (kotlin.math.abs(raw) >= 10_000) raw / 1000 else raw
-        if (rawMa == 0) return null
-        return when (status) {
-            BatteryChargeStatus.CHARGING -> kotlin.math.abs(rawMa)
-            BatteryChargeStatus.DISCHARGING -> -kotlin.math.abs(rawMa)
-            else -> rawMa
+        val (normalized, updatedUnit) = BatteryAnalytics.normalizeCurrentMa(
+            raw = raw,
+            status = status,
+            knownUnitIsMicroAmps = detectedCurrentUnitIsMicroAmps,
+            voltageMv = voltageMv
+        )
+        if (updatedUnit != null && updatedUnit != detectedCurrentUnitIsMicroAmps) {
+            detectedCurrentUnitIsMicroAmps = updatedUnit
         }
+        return normalized
     }
 
     private fun readThermalLevel(tempCelsius: Float?): ThermalLevel {
@@ -878,7 +1003,10 @@ class SystemMetricsRepository(private val context: Context) {
         return (ramPts + storagePts + cpuPts + cachePts).roundToInt().coerceIn(20, 100)
     }
 
-    private fun scanSafFolderForJunk(treeUriString: String): SafScanSummary? {
+    private fun scanSafFolderForJunk(
+        treeUriString: String,
+        includeHiddenFiles: Boolean
+    ): SafScanSummary? {
         return try {
             val treeUri = Uri.parse(treeUriString)
             val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
@@ -896,10 +1024,13 @@ class SystemMetricsRepository(private val context: Context) {
             val residualItems = ArrayList<CleanItem>(16)
             var residualBytes = 0L
 
-            var visited = 0
+            val largeItems = ArrayList<CleanItem>(16)
 
-            fun walk(parentDocId: String, parentLabel: String, depth: Int): Int {
-                if (depth > 3 || visited >= MAX_SAF_ITEMS) return 1
+            var visited = 0
+            var hiddenCount = 0
+
+            fun walk(parentDocId: String, parentLabel: String, depth: Int, inHiddenBranch: Boolean): Int {
+                if (depth > 4 || visited >= MAX_SAF_ITEMS) return 1
                 var childCount = 0
                 val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
                 appContext.contentResolver.query(
@@ -920,64 +1051,103 @@ class SystemMetricsRepository(private val context: Context) {
                     val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
 
                     while (cursor.moveToNext() && visited < MAX_SAF_ITEMS) {
-                        visited++
-                        childCount++
                         val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
                         val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
                         val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx).orEmpty() else ""
                         val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                        val isHidden = inHiddenBranch || name.startsWith(".")
+
+                        // Respect user's hidden files/folders toggle
+                        if (isHidden && !includeHiddenFiles) {
+                            childCount++
+                            continue
+                        }
+
+                        visited++
+                        childCount++
                         val docUriStr = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId).toString()
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            val subCount = walk(docId, name.ifBlank { parentLabel }, depth + 1)
+                            val subCount = walk(docId, name.ifBlank { parentLabel }, depth + 1, isHidden)
                             if (subCount == 0 && name.isNotBlank()) {
+                                if (isHidden) hiddenCount++
+                                val kindLabel = if (isHidden) "Thư mục ẩn rỗng" else "Thư mục rỗng"
                                 junkUris.add(docUriStr)
                                 junkItems.add(
                                     CleanItem(
                                         id = docUriStr,
                                         name = name,
-                                        subtitle = "Thư mục rỗng",
+                                        subtitle = if (parentLabel.isNotBlank()) "$kindLabel • $parentLabel" else kindLabel,
                                         sizeBytes = 0L,
-                                        isDirectory = true
+                                        isDirectory = true,
+                                        isHidden = isHidden
                                     )
                                 )
                             }
                         } else {
                             val lower = name.lowercase()
                             when {
-                                JUNK_EXTENSIONS.any { lower.endsWith(it) } -> {
+                                JUNK_EXTENSIONS.any { lower.endsWith(it) } ||
+                                    lower.startsWith(".thumbdata") -> {
+                                    if (isHidden) hiddenCount++
+                                    val kindLabel = if (isHidden) "Tệp ẩn tạm" else "Tệp tạm"
                                     junkUris.add(docUriStr)
                                     junkBytes += size
                                     junkItems.add(
                                         CleanItem(
                                             id = docUriStr,
                                             name = name.ifBlank { "Tệp rác" },
-                                            subtitle = if (parentLabel.isNotBlank()) "Tệp tạm • $parentLabel" else "Tệp tạm",
-                                            sizeBytes = size
+                                            subtitle = if (parentLabel.isNotBlank()) "$kindLabel • $parentLabel" else kindLabel,
+                                            sizeBytes = size,
+                                            isHidden = isHidden
                                         )
                                     )
                                 }
                                 APK_EXTENSIONS.any { lower.endsWith(it) } -> {
+                                    if (isHidden) hiddenCount++
+                                    val kindLabel = if (isHidden) "APK ẩn" else "Gói cài đặt"
                                     apkUris.add(docUriStr)
                                     apkBytes += size
                                     apkItems.add(
                                         CleanItem(
                                             id = docUriStr,
                                             name = name.ifBlank { "Gói APK" },
-                                            subtitle = if (parentLabel.isNotBlank()) "Gói cài đặt • $parentLabel" else "Gói cài đặt",
-                                            sizeBytes = size
+                                            subtitle = if (parentLabel.isNotBlank()) "$kindLabel • $parentLabel" else kindLabel,
+                                            sizeBytes = size,
+                                            isHidden = isHidden
                                         )
                                     )
                                 }
                                 RESIDUAL_EXTENSIONS.any { lower.endsWith(it) } || size == 0L -> {
+                                    if (isHidden) hiddenCount++
+                                    val kindLabel = when {
+                                        size == 0L && isHidden -> "Tệp ẩn rỗng 0B"
+                                        size == 0L -> "Tệp rỗng 0B"
+                                        isHidden -> "Tệp ẩn tải dở"
+                                        else -> "Tệp tải dở"
+                                    }
                                     residualUris.add(docUriStr)
                                     residualBytes += size
                                     residualItems.add(
                                         CleanItem(
                                             id = docUriStr,
                                             name = name.ifBlank { "Tệp tải dở" },
-                                            subtitle = if (size == 0L) "Tệp rỗng 0B" else "Tệp tải dở",
-                                            sizeBytes = size
+                                            subtitle = if (parentLabel.isNotBlank() && size > 0L) "$kindLabel • $parentLabel" else kindLabel,
+                                            sizeBytes = size,
+                                            isHidden = isHidden
+                                        )
+                                    )
+                                }
+                                size >= LARGE_FILE_THRESHOLD_BYTES -> {
+                                    if (isHidden) hiddenCount++
+                                    val kindLabel = if (isHidden) "Tệp ẩn lớn" else "Tệp lớn"
+                                    largeItems.add(
+                                        CleanItem(
+                                            id = docUriStr,
+                                            name = name.ifBlank { "Tệp lớn" },
+                                            subtitle = if (parentLabel.isNotBlank()) "$kindLabel • $parentLabel" else kindLabel,
+                                            sizeBytes = size,
+                                            isHidden = isHidden
                                         )
                                     )
                                 }
@@ -988,11 +1158,12 @@ class SystemMetricsRepository(private val context: Context) {
                 return childCount
             }
 
-            walk(rootDocId, rootName, 0)
+            walk(rootDocId, rootName, 0, inHiddenBranch = false)
 
             val sortedJunk = junkItems.sortedWith(compareByDescending<CleanItem> { it.sizeBytes }.thenBy { it.isDirectory })
             val sortedApk = apkItems.sortedByDescending { it.sizeBytes }
             val sortedResidual = residualItems.sortedByDescending { it.sizeBytes }
+            val sortedLarge = largeItems.sortedByDescending { it.sizeBytes }.take(40)
 
             SafScanSummary(
                 treeUri = treeUriString,
@@ -1017,7 +1188,16 @@ class SystemMetricsRepository(private val context: Context) {
                     docUris = residualUris,
                     sampleNames = sortedResidual.take(5).map { it.name },
                     items = sortedResidual
-                )
+                ),
+                largeFilesBucket = SafCategoryBucket(
+                    fileCount = sortedLarge.size,
+                    totalBytes = sortedLarge.sumOf { it.sizeBytes },
+                    docUris = sortedLarge.map { it.id },
+                    sampleNames = sortedLarge.take(5).map { it.name },
+                    items = sortedLarge
+                ),
+                includesHidden = includeHiddenFiles,
+                hiddenItemCount = hiddenCount
             )
         } catch (_: Exception) {
             null
@@ -1030,21 +1210,29 @@ class SystemMetricsRepository(private val context: Context) {
     ): Pair<Int, Long> {
         var deleted = 0
         var freed = 0L
-        val perFileEst = if (bucket.fileCount > 0) bucket.totalBytes / bucket.fileCount else 0L
+        val itemSizeMap = bucket.items.associate { it.id to (if (it.isDirectory) 0L else it.sizeBytes) }
         for (docUriStr in bucket.docUris) {
             if (docUriStr in excludedItemIds) continue
             try {
                 val uri = Uri.parse(docUriStr)
-                var fileSize = perFileEst
+                var fileSize = itemSizeMap[docUriStr] ?: 0L
                 appContext.contentResolver.query(
                     uri,
-                    arrayOf(DocumentsContract.Document.COLUMN_SIZE),
+                    arrayOf(
+                        DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        DocumentsContract.Document.COLUMN_SIZE
+                    ),
                     null,
                     null,
                     null
                 )?.use { c ->
-                    if (c.moveToFirst() && !c.isNull(0)) {
-                        fileSize = c.getLong(0).coerceAtLeast(0L)
+                    if (c.moveToFirst()) {
+                        val mime = if (!c.isNull(0)) c.getString(0).orEmpty() else ""
+                        fileSize = when {
+                            mime == DocumentsContract.Document.MIME_TYPE_DIR -> 0L
+                            !c.isNull(1) -> c.getLong(1).coerceAtLeast(0L)
+                            else -> itemSizeMap[docUriStr] ?: 0L
+                        }
                     }
                 }
                 if (DocumentsContract.deleteDocument(appContext.contentResolver, uri)) {
@@ -1058,6 +1246,241 @@ class SystemMetricsRepository(private val context: Context) {
         return deleted to freed
     }
 
+    fun hasUsageStatsPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        return try {
+            val appOps = appContext.getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager
+                ?: return false
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                appOps.unsafeCheckOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    appContext.packageName
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appOps.checkOpNoThrow(
+                    AppOpsManager.OPSTR_GET_USAGE_STATS,
+                    Process.myUid(),
+                    appContext.packageName
+                )
+            }
+            mode == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun createUsageAccessIntent(): Intent {
+        val packageSpecific = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+            data = Uri.parse("package:${appContext.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return if (packageSpecific.resolveActivity(appContext.packageManager) != null) {
+            packageSpecific
+        } else {
+            Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+    }
+
+    fun createAppDetailsIntent(packageName: String): Intent {
+        return Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:$packageName")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+
+    /**
+     * Scans launcher-visible apps using targeted <queries> + StorageStatsManager (API 26+).
+     * Never stores Bitmaps in state; Compose loads icons lazily per visible row.
+     */
+    suspend fun scanInstalledAppsCache(maxApps: Int = 25): AppCacheScanState = withContext(Dispatchers.IO) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            return@withContext AppCacheScanState(
+                hasPermission = false,
+                isScanning = false,
+                isSupportedApi = false,
+                items = emptyList(),
+                lastScannedAtMs = System.currentTimeMillis()
+            )
+        }
+        val granted = hasUsageStatsPermission()
+        if (!granted) {
+            return@withContext AppCacheScanState(
+                hasPermission = false,
+                isScanning = false,
+                isSupportedApi = true,
+                items = emptyList(),
+                lastScannedAtMs = System.currentTimeMillis()
+            )
+        }
+
+        val pm = appContext.packageManager
+        val statsManager = appContext.getSystemService(Context.STORAGE_STATS_SERVICE) as? StorageStatsManager
+            ?: return@withContext AppCacheScanState(
+                hasPermission = true,
+                isScanning = false,
+                isSupportedApi = false,
+                items = emptyList(),
+                lastScannedAtMs = System.currentTimeMillis()
+            )
+
+        val userHandle = Process.myUserHandle()
+        val ownPkg = appContext.packageName
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+
+        val resolveInfos = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val seenPackages = mutableSetOf<String>()
+        val results = mutableListOf<AppCacheItem>()
+
+        for (info in resolveInfos) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg == ownPkg || !seenPackages.add(pkg)) continue
+            val cacheBytes = try {
+                val stats = statsManager.queryStatsForPackage(StorageManager.UUID_DEFAULT, pkg, userHandle)
+                stats.cacheBytes.coerceAtLeast(0L)
+            } catch (_: Exception) {
+                0L
+            }
+            if (cacheBytes <= 0L) continue
+            val label = runCatching {
+                info.loadLabel(pm).toString().ifBlank { pkg }
+            }.getOrDefault(pkg)
+            results.add(
+                AppCacheItem(
+                    packageName = pkg,
+                    appLabel = label,
+                    cacheBytes = cacheBytes
+                )
+            )
+        }
+
+        val sorted = results.sortedByDescending { it.cacheBytes }.take(maxApps)
+        AppCacheScanState(
+            hasPermission = true,
+            isScanning = false,
+            isSupportedApi = true,
+            items = sorted,
+            lastScannedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    /**
+     * Lists recently active launcher apps via UsageStatsManager (no root, no Accessibility).
+     * Android 5+/7+ blocks reading other apps' exact RAM PSS without root, so we NEVER fake MB values.
+     */
+    suspend fun scanRecentActiveApps(maxApps: Int = 20): TaskManagerState = withContext(Dispatchers.IO) {
+        val ownRam = readOwnAppMemoryBytes()
+        val granted = hasUsageStatsPermission()
+        if (!granted) {
+            return@withContext TaskManagerState(
+                hasPermission = false,
+                isScanning = false,
+                ownRamBytes = ownRam,
+                items = emptyList(),
+                lastScannedAtMs = System.currentTimeMillis()
+            )
+        }
+
+        val usm = appContext.getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
+            ?: return@withContext TaskManagerState(
+                hasPermission = true,
+                isScanning = false,
+                ownRamBytes = ownRam,
+                items = emptyList(),
+                lastScannedAtMs = System.currentTimeMillis()
+            )
+
+        val now = System.currentTimeMillis()
+        val windowStart = now - 24L * 60L * 60L * 1000L
+        val statsMap = runCatching {
+            usm.queryAndAggregateUsageStats(windowStart, now)
+        }.getOrDefault(emptyMap())
+
+        val pm = appContext.packageManager
+        val ownPkg = appContext.packageName
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val launcherApps = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(launcherIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(launcherIntent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val seen = mutableSetOf<String>()
+        val items = mutableListOf<RunningAppProcessItem>()
+
+        for (info in launcherApps) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg == ownPkg || !seen.add(pkg)) continue
+            val usage = statsMap[pkg] ?: continue
+            if (usage.lastTimeUsed <= windowStart) continue
+
+            val label = runCatching {
+                info.loadLabel(pm).toString().ifBlank { pkg }
+            }.getOrDefault(pkg)
+
+            items.add(
+                RunningAppProcessItem(
+                    packageName = pkg,
+                    appLabel = label,
+                    lastUsedTimeMs = usage.lastTimeUsed,
+                    foregroundTimeMs = usage.totalTimeInForeground.coerceAtLeast(0L),
+                    isRecent = (now - usage.lastTimeUsed) <= 15L * 60L * 1000L
+                )
+            )
+        }
+
+        TaskManagerState(
+            hasPermission = true,
+            isScanning = false,
+            ownRamBytes = ownRam,
+            items = items.sortedByDescending { it.lastUsedTimeMs }.take(maxApps),
+            lastScannedAtMs = now
+        )
+    }
+
+    /**
+     * Calls killBackgroundProcesses for a single package and returns the real measured availMem delta.
+     */
+    suspend fun endAppBackgroundTask(packageName: String): Long = withContext(Dispatchers.IO) {
+        val before = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }.availMem
+        runCatching { activityManager.killBackgroundProcesses(packageName) }
+        delay(120L)
+        val after = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }.availMem
+        (after - before).coerceAtLeast(0L)
+    }
+
+    /**
+     * Calls killBackgroundProcesses for multiple packages and returns (countSent, realAvailMemDeltaBytes).
+     */
+    suspend fun endAllBackgroundTasks(packageNames: List<String>): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        if (packageNames.isEmpty()) return@withContext 0 to 0L
+        val before = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }.availMem
+        var count = 0
+        for (pkg in packageNames) {
+            runCatching {
+                activityManager.killBackgroundProcesses(pkg)
+                count++
+            }
+        }
+        delay(180L)
+        val after = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }.availMem
+        count to (after - before).coerceAtLeast(0L)
+    }
+
     private fun buildDeviceName(): String {
         val manufacturer = Build.MANUFACTURER.orEmpty().replaceFirstChar { it.uppercase() }
         val model = Build.MODEL.orEmpty()
@@ -1068,8 +1491,11 @@ class SystemMetricsRepository(private val context: Context) {
         // Treat devices <= 2.2 GB RAM as low-RAM friendly devices (catches 1GB, 1.5GB, 2GB phones)
         private const val LOW_RAM_BYTES_CUTOFF = 2_350L * 1024L * 1024L
         private const val FULL_CAPACITY_CACHE_MS = 60_000L
-        private const val MAX_SAF_ITEMS = 500
-        private val JUNK_EXTENSIONS = listOf(".tmp", ".temp", ".log", ".bak", ".cache", ".old", ".crash", ".dmp")
+        private const val MAX_SAF_ITEMS = 1200
+        private const val LARGE_FILE_THRESHOLD_BYTES = 25L * 1024L * 1024L
+        private val JUNK_EXTENSIONS = listOf(
+            ".tmp", ".temp", ".log", ".bak", ".cache", ".old", ".crash", ".dmp", ".exo", ".chk", ".swp"
+        )
         private val APK_EXTENSIONS = listOf(".apk", ".apks", ".xapk")
         private val RESIDUAL_EXTENSIONS = listOf(".part", ".crdownload", ".download", ".partial")
     }

@@ -1,0 +1,178 @@
+name: Build & Release APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Chọn loại APK (auto = dùng Release nếu đã cài Secrets, ngược lại Debug)"
+        required: false
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - release
+          - debug
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build APK & Create GitHub Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read version from app/build.gradle.kts
+        id: version
+        run: |
+          VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="v${VERSION_NAME}"
+          fi
+
+          if [[ -z "$VERSION_NAME" || -z "$TAG" ]]; then
+            echo "::error::Could not determine versionName from app/build.gradle.kts"
+            exit 1
+          fi
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Detected versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, tag=${TAG}"
+
+      - name: Check if release already exists
+        id: check_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} already exists."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve build mode (Release vs Debug)
+        id: mode
+        if: github.event_name != 'push' || github.ref_type == 'tag' || steps.check_release.outputs.exists != 'true'
+        env:
+          INPUT_TYPE: ${{ github.event.inputs.build_type || 'auto' }}
+          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
+          HAS_STORE_PASS: ${{ secrets.STORE_PASSWORD != '' }}
+          HAS_KEY_PASS: ${{ secrets.KEY_PASSWORD != '' }}
+        run: |
+          HAS_ALL="false"
+          if [[ "$HAS_KEYSTORE" == "true" && "$HAS_STORE_PASS" == "true" && "$HAS_KEY_PASS" == "true" ]]; then
+            HAS_ALL="true"
+          fi
+
+          if [[ "$INPUT_TYPE" == "release" && "$HAS_ALL" != "true" ]]; then
+            echo "::error::Thiếu GitHub Secrets (RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) để build Release APK."
+            exit 1
+          fi
+
+          if [[ "$INPUT_TYPE" == "release" || ( "$INPUT_TYPE" == "auto" && "$HAS_ALL" == "true" ) ]]; then
+            echo "type=release" >> "$GITHUB_OUTPUT"
+            echo "Selected build mode: release (signed with GitHub Secrets keystore)"
+          else
+            echo "type=debug" >> "$GITHUB_OUTPUT"
+            echo "Selected build mode: debug (fallback using debug.keystore.base64)"
+          fi
+
+      - name: Set up JDK 17
+        if: steps.mode.outputs.type != ''
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        if: steps.mode.outputs.type != ''
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        if: steps.mode.outputs.type != ''
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build Release APK
+        if: steps.mode.outputs.type == 'release'
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEYSTORE_PATH: ${{ runner.temp }}/my-upload-key.jks
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+          chmod +x gradlew
+          ./gradlew :app:assembleRelease --no-daemon
+          mkdir -p dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/TinhGon-v${VERSION_NAME}.apk"
+
+      - name: Build Debug APK
+        if: steps.mode.outputs.type == 'debug'
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+        run: |
+          if [[ ! -f debug.keystore && -f debug.keystore.base64 ]]; then
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+          fi
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --no-daemon
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/TinhGon-v${VERSION_NAME}-debug.apk"
+
+      - name: Create or update GitHub Release
+        if: steps.mode.outputs.type != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          BUILD_TYPE: ${{ steps.mode.outputs.type }}
+          RELEASE_EXISTS: ${{ steps.check_release.outputs.exists }}
+        run: |
+          if [[ "$BUILD_TYPE" == "release" ]]; then
+            APK_FILE="dist/TinhGon-v${VERSION_NAME}.apk"
+            cat <<EOF > release-notes.md
+          Bản **Release APK** đã ký keystore (\`versionName: ${VERSION_NAME}\`, \`versionCode: ${VERSION_CODE}\`).
+          EOF
+          else
+            APK_FILE="dist/TinhGon-v${VERSION_NAME}-debug.apk"
+            cat <<EOF > release-notes.md
+          Bản **Debug APK** dùng để cài test nhanh (\`versionName: ${VERSION_NAME}\`, \`versionCode: ${VERSION_CODE}\`).
+
+          > Để tự động xuất **Release APK** chính thức, hãy thêm 3 secret trong **Settings → Secrets and variables → Actions**: \`RELEASE_KEYSTORE_BASE64\`, \`STORE_PASSWORD\`, \`KEY_PASSWORD\`.
+          EOF
+          fi
+
+          if [[ "$RELEASE_EXISTS" == "true" ]]; then
+            gh release upload "$TAG" "$APK_FILE" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" \
+              --title "Tinh Gọn ${TAG}" \
+              --notes-file release-notes.md
+          fi
+          rm -f release-notes.md
+
+      - name: Cleanup temporary keystores
+        if: always()
+        run: |
+          rm -f "${{ runner.temp }}/my-upload-key.jks" debug.keystore

@@ -44,6 +44,8 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -53,6 +55,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -77,11 +80,16 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.FormatUtils
 import com.example.data.SystemShortcutType
+import com.example.model.AppCacheFilter
+import com.example.model.AppCacheScanState
 import com.example.model.CleanItem
 import com.example.model.CleanItemCategory
 import com.example.model.CleanSelection
 import com.example.model.SafCategoryBucket
 import com.example.model.SystemSnapshot
+import com.example.model.TaskManagerState
+import com.example.ui.components.AppCacheSection
+import com.example.ui.components.TaskManagerSection
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.TinhGonTheme
 
@@ -89,7 +97,8 @@ private enum class CleanRowId {
     CACHE,
     JUNK,
     APK,
-    RESIDUAL
+    RESIDUAL,
+    LARGE
 }
 
 @Composable
@@ -97,18 +106,40 @@ fun CleanScreen(
     snapshot: SystemSnapshot,
     selection: CleanSelection,
     hasSafFolder: Boolean,
+    showHiddenFiles: Boolean = false,
     ultraLiteMode: Boolean,
     isCleaning: Boolean,
+    appCacheState: AppCacheScanState = AppCacheScanState(),
+    appCacheFilter: AppCacheFilter = AppCacheFilter.ALL,
+    selectedAppCachePackages: Set<String> = emptySet(),
+    pendingAppQueue: List<String> = emptyList(),
+    sessionCacheFreedBytes: Long = 0L,
+    taskManagerState: TaskManagerState = TaskManagerState(),
     onToggleAppCache: () -> Unit,
     onToggleSafJunk: () -> Unit,
     onToggleSafApk: () -> Unit,
     onToggleSafResidual: () -> Unit,
+    onToggleSafLarge: () -> Unit = {},
+    onToggleShowHiddenFiles: (Boolean) -> Unit = {},
     onToggleCleanItem: (CleanItemCategory, String) -> Unit,
     onSafFolderPicked: (Uri?) -> Unit,
     onClearSafFolder: () -> Unit,
     onCleanStorageOnly: () -> Unit,
     onBoostRamOnly: () -> Unit,
     onOptimizeCpuOnly: () -> Unit,
+    onOpenUsageAccess: () -> Unit = {},
+    onOpenSystemStorage: () -> Unit = {},
+    onRescanAppCache: () -> Unit = {},
+    onSelectAppCacheFilter: (AppCacheFilter) -> Unit = {},
+    onToggleSelectAllAppCache: () -> Unit = {},
+    onToggleAppCachePackage: (String) -> Unit = {},
+    onStartAppCacheQueue: () -> Unit = {},
+    onOpenNextQueuedApp: () -> Unit = {},
+    onCancelAppCacheQueue: () -> Unit = {},
+    onOpenSingleAppInfo: (String) -> Unit = {},
+    onRefreshTaskManager: () -> Unit = {},
+    onEndTask: (String, String) -> Unit = { _, _ -> },
+    onEndAllTasks: () -> Unit = {},
     onOpenShortcut: (SystemShortcutType) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -138,6 +169,10 @@ fun CleanScreen(
     val junkBucket = saf?.junkBucket ?: SafCategoryBucket()
     val apkBucket = saf?.apkBucket ?: SafCategoryBucket()
     val residualBucket = saf?.residualBucket ?: SafCategoryBucket()
+    val largeBucket = saf?.largeFilesBucket ?: SafCategoryBucket()
+    val appCacheByPackage = remember(appCacheState.items) {
+        appCacheState.items.associate { it.packageName to it.cacheBytes }
+    }
 
     fun selectedBytesFor(checked: Boolean, items: List<CleanItem>, fallbackTotal: Long): Long {
         if (!checked) return 0L
@@ -157,7 +192,10 @@ fun CleanScreen(
     val residualSelectedBytes = remember(residualBucket.items, residualBucket.totalBytes, selection.includeSafResidual, selection.excludedItemIds) {
         selectedBytesFor(selection.includeSafResidual, residualBucket.items, residualBucket.totalBytes)
     }
-    val selectedStorageBytes = cacheSelectedBytes + junkSelectedBytes + apkSelectedBytes + residualSelectedBytes
+    val largeSelectedBytes = remember(largeBucket.items, largeBucket.totalBytes, selection.includeSafLarge, selection.excludedItemIds) {
+        selectedBytesFor(selection.includeSafLarge, largeBucket.items, largeBucket.totalBytes)
+    }
+    val selectedStorageBytes = cacheSelectedBytes + junkSelectedBytes + apkSelectedBytes + residualSelectedBytes + largeSelectedBytes
 
     fun toggleExpand(id: CleanRowId) {
         expandedRow = if (expandedRow == id) null else id
@@ -251,14 +289,71 @@ fun CleanScreen(
                 }
             }
 
-            // Section 1: Storage-only checklist
+            // Section 1: Storage-only checklist + Show Hidden Files toggle
             item(key = "storage_section_label") {
-                Text(
-                    text = stringResource(R.string.clean_section_storage),
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 20.dp)
-                )
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.clean_section_storage),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 20.dp)
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp)
+                            .clip(MaterialTheme.shapes.large)
+                            .clickable { onToggleShowHiddenFiles(!showHiddenFiles) },
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, semantic.cardBorder),
+                        tonalElevation = 0.dp
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = if (showHiddenFiles) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
+                                contentDescription = null,
+                                tint = if (showHiddenFiles) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = stringResource(R.string.clean_show_hidden_title),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (showHiddenFiles && (saf?.hiddenItemCount ?: 0) > 0) {
+                                        stringResource(R.string.clean_show_hidden_count_fmt, saf?.hiddenItemCount ?: 0)
+                                    } else {
+                                        stringResource(R.string.clean_show_hidden_desc)
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (showHiddenFiles && (saf?.hiddenItemCount ?: 0) > 0) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Switch(
+                                checked = showHiddenFiles,
+                                onCheckedChange = onToggleShowHiddenFiles,
+                                modifier = Modifier.testTag("show_hidden_files_switch")
+                            )
+                        }
+                    }
+                }
             }
 
             item(key = "clean_checklist") {
@@ -372,8 +467,73 @@ fun CleanScreen(
                             onToggleItem = { itemId -> onToggleCleanItem(CleanItemCategory.RESIDUAL, itemId) },
                             rowTestTag = "clean_residual_card"
                         )
+                        HairlineInsetDivider()
+
+                        ExpandableCleanRow(
+                            title = stringResource(R.string.clean_cat_large),
+                            sizeText = FormatUtils.formatCleanSizeVi(
+                                if (selection.includeSafLarge) largeSelectedBytes else largeBucket.totalBytes
+                            ),
+                            checked = selection.includeSafLarge,
+                            expanded = expandedRow == CleanRowId.LARGE,
+                            ultraLiteMode = ultraLiteMode,
+                            items = largeBucket.items,
+                            category = CleanItemCategory.LARGE,
+                            excludedItemIds = selection.excludedItemIds,
+                            emptyNote = if (hasSafFolder) {
+                                stringResource(R.string.clean_item_empty_note)
+                            } else {
+                                stringResource(R.string.clean_saf_root_hint)
+                            },
+                            needsFolderPrompt = !hasSafFolder,
+                            onPickFolder = { folderPickerLauncher.launch(initialStorageUri) },
+                            onToggleExpand = { toggleExpand(CleanRowId.LARGE) },
+                            onToggleCheck = {
+                                if (hasSafFolder) onToggleSafLarge() else folderPickerLauncher.launch(initialStorageUri)
+                            },
+                            onToggleItem = { itemId -> onToggleCleanItem(CleanItemCategory.LARGE, itemId) },
+                            rowTestTag = "clean_large_card"
+                        )
                     }
                 }
+            }
+
+            // Section 1.5: Installed apps real cache list with icons & Play-compliant queue
+            item(key = "app_cache_section") {
+                AppCacheSection(
+                    appCacheState = appCacheState,
+                    selectedPackages = selectedAppCachePackages,
+                    pendingQueue = pendingAppQueue,
+                    activeFilter = appCacheFilter,
+                    sessionCacheFreedBytes = sessionCacheFreedBytes,
+                    onSelectFilter = onSelectAppCacheFilter,
+                    onToggleSelectAll = onToggleSelectAllAppCache,
+                    onOpenUsageAccess = onOpenUsageAccess,
+                    onOpenSystemStorage = onOpenSystemStorage,
+                    onRescan = onRescanAppCache,
+                    onTogglePackage = onToggleAppCachePackage,
+                    onStartQueue = onStartAppCacheQueue,
+                    onOpenNextInQueue = onOpenNextQueuedApp,
+                    onCancelQueue = onCancelAppCacheQueue,
+                    onOpenSingleApp = onOpenSingleAppInfo,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+
+            // Section 1.8: Upgraded Mini Task Manager (RAM & End Task)
+            item(key = "task_manager_section") {
+                TaskManagerSection(
+                    snapshot = snapshot,
+                    taskState = taskManagerState,
+                    appCacheByPackage = appCacheByPackage,
+                    ultraLiteMode = ultraLiteMode,
+                    onRefresh = onRefreshTaskManager,
+                    onOpenUsageAccess = onOpenUsageAccess,
+                    onEndTask = onEndTask,
+                    onEndAllTasks = onEndAllTasks,
+                    onOpenForceStop = onOpenSingleAppInfo,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
             }
 
             // Section 2: Standalone single-purpose RAM & CPU tools
@@ -693,7 +853,8 @@ private fun ExpandableCleanRow(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(modifier = Modifier.width(2.dp))
                 Icon(
@@ -842,6 +1003,11 @@ private fun CleanSubItemRow(
             semantic.storageAccent,
             semantic.storageContainer
         )
+        category == CleanItemCategory.LARGE -> Triple(
+            Icons.Rounded.Storage,
+            semantic.moderate,
+            semantic.moderateContainer
+        )
         else -> Triple(
             Icons.Rounded.DeleteOutline,
             MaterialTheme.colorScheme.onSurfaceVariant,
@@ -872,13 +1038,32 @@ private fun CleanSubItemRow(
         }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = item.name,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = item.name,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (item.isHidden) {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = stringResource(R.string.clean_hidden_badge),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
             Text(
                 text = item.subtitle,
                 style = MaterialTheme.typography.bodySmall,
