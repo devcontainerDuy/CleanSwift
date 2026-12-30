@@ -93,17 +93,17 @@ jobs:
             echo "Selected build mode: release (signed with GitHub Secrets keystore)"
           else
             echo "type=debug" >> "$GITHUB_OUTPUT"
-            echo "Selected build mode: debug (fallback using debug.keystore.base64)"
+            echo "Selected build mode: debug (fallback debug keystore)"
           fi
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         if: steps.mode.outputs.type != ''
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: "21"
 
-      - name: Prepare preinstalled Android SDK
+      - name: Prepare preinstalled Android SDK (API 37)
         if: steps.mode.outputs.type != ''
         run: |
           SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
@@ -113,17 +113,31 @@ jobs:
           fi
           echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
-          echo "Using preinstalled Android SDK at: ${SDK_ROOT}"
+          echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+          if [[ -d "${SDK_ROOT}/cmdline-tools/latest/bin" ]]; then
+            echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          fi
+          echo "Using Android SDK at: ${SDK_ROOT}"
 
           SDKMANAGER=$(command -v sdkmanager || ls "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n1 || true)
           if [[ -n "$SDKMANAGER" ]]; then
             { yes || true; } | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null
-            echo "Accepted Android SDK licenses using: ${SDKMANAGER}"
+            if [[ ! -d "${SDK_ROOT}/platforms/android-37.0" && ! -d "${SDK_ROOT}/platforms/android-37" ]]; then
+              echo "Installing Android SDK platform 37.0 & build-tools..."
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37.0" "build-tools;37.0.0" || \
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-37" "build-tools;36.0.0" || true
+            fi
           fi
+          echo "Installed platforms:"
+          ls -1 "${SDK_ROOT}/platforms" 2>/dev/null || true
+          echo "Installed build-tools:"
+          ls -1 "${SDK_ROOT}/build-tools" 2>/dev/null || true
 
-      - name: Set up Gradle
+      - name: Set up Gradle 9.3.1
         if: steps.mode.outputs.type != ''
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.3.1"
 
       - name: Build Release APK
         if: steps.mode.outputs.type == 'release'
@@ -135,8 +149,24 @@ jobs:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: |
           printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
-          chmod +x gradlew
-          ./gradlew :app:assembleRelease --no-daemon
+          if [[ -f gradlew && -f gradle/wrapper/gradle-wrapper.jar ]]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          "$GRADLE_CMD" :app:assembleRelease \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8"
+          if [[ ! -f app/build/outputs/apk/release/app-release.apk ]]; then
+            echo "::error::app-release.apk not found after build"
+            find app/build/outputs/apk -maxdepth 3 2>/dev/null || true
+            exit 1
+          fi
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/TinhGon-v${VERSION_NAME}.apk"
           cp app/build/outputs/apk/release/app-release.apk "dist/TinhGon-latest.apk"
@@ -146,11 +176,39 @@ jobs:
         env:
           VERSION_NAME: ${{ steps.version.outputs.version_name }}
         run: |
-          if [[ ! -f debug.keystore && -f debug.keystore.base64 ]]; then
-            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+          if [[ ! -f debug.keystore ]]; then
+            if [[ -f debug.keystore.base64 ]]; then
+              tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
-          chmod +x gradlew
-          ./gradlew :app:assembleDebug --no-daemon
+          if [[ -f gradlew && -f gradle/wrapper/gradle-wrapper.jar ]]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          "$GRADLE_CMD" :app:assembleDebug \
+            --no-daemon \
+            --no-configuration-cache \
+            --max-workers=2 \
+            --stacktrace \
+            -Dorg.gradle.jvmargs="-Xmx3g -Dfile.encoding=UTF-8"
+          if [[ ! -f app/build/outputs/apk/debug/app-debug.apk ]]; then
+            echo "::error::app-debug.apk not found after build"
+            find app/build/outputs/apk -maxdepth 3 2>/dev/null || true
+            exit 1
+          fi
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk "dist/TinhGon-v${VERSION_NAME}-debug.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "dist/TinhGon-latest.apk"
