@@ -139,6 +139,7 @@ jobs:
           ./gradlew :app:assembleRelease --no-daemon
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk "dist/TinhGon-v${VERSION_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "dist/TinhGon-latest.apk"
 
       - name: Build Debug APK
         if: steps.mode.outputs.type == 'debug'
@@ -152,6 +153,7 @@ jobs:
           ./gradlew :app:assembleDebug --no-daemon
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk "dist/TinhGon-v${VERSION_NAME}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/TinhGon-latest.apk"
 
       - name: Create or update GitHub Release
         if: steps.mode.outputs.type != ''
@@ -163,6 +165,7 @@ jobs:
           BUILD_TYPE: ${{ steps.mode.outputs.type }}
           RELEASE_EXISTS: ${{ steps.check_release.outputs.exists }}
         run: |
+          LATEST_FILE="dist/TinhGon-latest.apk"
           if [[ "$BUILD_TYPE" == "release" ]]; then
             APK_FILE="dist/TinhGon-v${VERSION_NAME}.apk"
             cat <<EOF > release-notes.md
@@ -178,9 +181,9 @@ jobs:
           fi
 
           if [[ "$RELEASE_EXISTS" == "true" ]]; then
-            gh release upload "$TAG" "$APK_FILE" --clobber
+            gh release upload "$TAG" "$APK_FILE" "$LATEST_FILE" --clobber
           else
-            gh release create "$TAG" "$APK_FILE" \
+            gh release create "$TAG" "$APK_FILE" "$LATEST_FILE" \
               --title "Tinh Gọn ${TAG}" \
               --notes-file release-notes.md
           fi

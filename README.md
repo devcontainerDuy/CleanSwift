@@ -4,12 +4,24 @@
 ![Language](https://img.shields.io/badge/Kotlin-Compose-7F52FF?logo=kotlin&logoColor=white)
 ![Min SDK](https://img.shields.io/badge/Min%20SDK-24%20(Android%207.0)-0F8E85)
 ![Target SDK](https://img.shields.io/badge/Target%20SDK-37-0F8E85)
-![Version](https://img.shields.io/badge/Version-5.0-blue)
+[![Latest Release](https://img.shields.io/github/v/release/devcontainerDuy/CleanSwift?label=Release&color=0F8E85)](https://github.com/devcontainerDuy/CleanSwift/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/devcontainerDuy/CleanSwift/total?label=Downloads&color=blue)](https://github.com/devcontainerDuy/CleanSwift/releases)
 ![License](https://img.shields.io/badge/License-MIT-green.svg)
 
 **Tinh Gọn** là ứng dụng dọn dẹp bộ nhớ đệm, giải phóng RAM và theo dõi hệ thống **siêu nhẹ** bằng tiếng Việt, được thiết kế tối ưu cho các thiết bị Android cấu hình thấp (RAM 1GB – 2GB).
 
 Ứng dụng tuân thủ chặt chẽ chính sách quyền riêng tư của Google Play: **không chạy dịch vụ nền liên tục**, **không yêu cầu quyền nhạy cảm/nguy hiểm về bộ nhớ toàn máy**, và **tách bạch rõ ràng từng tác vụ tối ưu**.
+
+---
+
+## ⬇️ Tải xuống (APK mới nhất)
+
+Các liên kết dưới đây **tự động trỏ tới phiên bản mới nhất** mỗi khi có GitHub Release mới (không cần sửa README thủ công):
+
+- **[📥 Tải nhanh `TinhGon-latest.apk`](https://github.com/devcontainerDuy/CleanSwift/releases/latest/download/TinhGon-latest.apk)** *(1 chạm tải ngay bản APK mới nhất)*
+- **[📦 Xem tất cả phiên bản & ghi chú thay đổi](https://github.com/devcontainerDuy/CleanSwift/releases/latest)**
+
+> **Lưu ý khi cài đặt:** Nếu máy chưa bật cài ứng dụng từ trình duyệt/trình quản lý tệp, Android sẽ hỏi cấp quyền cài đặt cho trình duyệt đó. Khi nâng cấp từ bản cũ, hãy dùng cùng loại bản ký (Release hoặc Debug) để cài đè không mất dữ liệu.
 
 ---
 
@@ -102,8 +114,8 @@ app/src/main/java/com/example/
 
 ### Build bản Debug bằng dòng lệnh
 ```bash
-git clone <url-repository-cua-ban>
-cd "Tinh Gon"
+git clone https://github.com/devcontainerDuy/CleanSwift.git
+cd CleanSwift
 ./gradlew :app:assembleDebug
 ```
 
