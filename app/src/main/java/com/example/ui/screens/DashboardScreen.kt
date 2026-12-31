@@ -4,6 +4,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -50,6 +52,7 @@ import com.example.ui.components.HealthGaugeCard
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.TinhGonTheme
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun DashboardScreen(
     snapshot: SystemSnapshot,
@@ -93,6 +96,8 @@ fun DashboardScreen(
                     )
                 }
 
+                Spacer(modifier = Modifier.width(8.dp))
+
                 // Proof-of-lightness badge showing this app's own real memory footprint
                 Surface(
                     shape = RoundedCornerShape(50.dp),
@@ -116,7 +121,8 @@ fun DashboardScreen(
                             ),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
                         )
                     }
                 }
@@ -124,7 +130,10 @@ fun DashboardScreen(
 
             if (snapshot.isLowRamDevice || preferences.ultraLiteMode) {
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     if (snapshot.isLowRamDevice) {
                         CompactPillBadge(
                             icon = Icons.Rounded.Memory,

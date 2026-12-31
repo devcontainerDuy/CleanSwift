@@ -42,6 +42,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.FormatUtils
@@ -117,7 +118,9 @@ fun HealthGaugeCard(
                             text = stringResource(statusRes),
                             style = MaterialTheme.typography.labelMedium,
                             color = accentColor,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -204,9 +207,12 @@ fun HealthGaugeCard(
                 )
             } else {
                 val cleanableText = if (snapshot.totalCleanableBytes > 0L) {
-                    "Phát hiện ${FormatUtils.formatBytes(snapshot.totalCleanableBytes)} tệp tạm an toàn"
+                    stringResource(
+                        R.string.health_detected_fmt,
+                        FormatUtils.formatBytes(snapshot.totalCleanableBytes)
+                    )
                 } else {
-                    "Sẵn sàng làm mới RAM & bộ nhớ đệm"
+                    stringResource(R.string.health_ready_hint)
                 }
                 Text(
                     text = cleanableText,

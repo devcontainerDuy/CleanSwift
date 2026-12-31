@@ -20,6 +20,7 @@ import android.os.SystemClock
 import android.os.storage.StorageManager
 import android.provider.DocumentsContract
 import android.provider.Settings
+import com.example.R
 import com.example.model.AppCacheItem
 import com.example.model.AppCacheScanState
 import com.example.model.BatteryChargeSession
@@ -391,9 +392,9 @@ class SystemMetricsRepository(private val context: Context) {
         for (root in getCacheRoots()) {
             if (!root.exists()) continue
             val rootLabel = when (root.absolutePath) {
-                appContext.cacheDir.absolutePath -> "Bộ nhớ đệm nội bộ"
-                appContext.externalCacheDir?.absolutePath -> "Bộ nhớ đệm ngoài"
-                else -> "Bộ nhớ mã tạm"
+                appContext.cacheDir.absolutePath -> appContext.getString(R.string.clean_cache_root_internal)
+                appContext.externalCacheDir?.absolutePath -> appContext.getString(R.string.clean_cache_root_external)
+                else -> appContext.getString(R.string.clean_cache_root_code)
             }
             val children = root.listFiles() ?: continue
             var rootBytes = 0L
@@ -1296,7 +1297,7 @@ class SystemMetricsRepository(private val context: Context) {
      * Scans launcher-visible apps using targeted <queries> + StorageStatsManager (API 26+).
      * Never stores Bitmaps in state; Compose loads icons lazily per visible row.
      */
-    suspend fun scanInstalledAppsCache(maxApps: Int = 25): AppCacheScanState = withContext(Dispatchers.IO) {
+    suspend fun scanInstalledAppsCache(maxApps: Int = DEFAULT_MAX_CACHE_APPS): AppCacheScanState = withContext(Dispatchers.IO) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return@withContext AppCacheScanState(
                 hasPermission = false,
@@ -1488,6 +1489,7 @@ class SystemMetricsRepository(private val context: Context) {
     }
 
     companion object {
+        const val DEFAULT_MAX_CACHE_APPS = 25
         // Treat devices <= 2.2 GB RAM as low-RAM friendly devices (catches 1GB, 1.5GB, 2GB phones)
         private const val LOW_RAM_BYTES_CUTOFF = 2_350L * 1024L * 1024L
         private const val FULL_CAPACITY_CACHE_MS = 60_000L

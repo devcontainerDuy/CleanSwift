@@ -234,6 +234,8 @@ fun CleanScreen(
                             )
                         }
 
+                        Spacer(modifier = Modifier.width(8.dp))
+
                         OutlinedButton(
                             onClick = { folderPickerLauncher.launch(initialStorageUri) },
                             shape = RoundedCornerShape(50.dp),
@@ -252,7 +254,8 @@ fun CleanScreen(
                                 text = stringResource(
                                     if (hasSafFolder) R.string.action_change_folder else R.string.action_choose_folder
                                 ),
-                                style = MaterialTheme.typography.labelMedium
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
                             )
                         }
                     }
@@ -726,7 +729,9 @@ fun CleanScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = buttonLabel,
-                            style = MaterialTheme.typography.titleSmall
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -879,7 +884,8 @@ private fun ExpandableCleanRow(
                     MaterialTheme.colorScheme.onSurface
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
-                }
+                },
+                maxLines = 1
             )
 
             Box(
@@ -1081,7 +1087,8 @@ private fun CleanSubItemRow(
                     MaterialTheme.colorScheme.onSurface
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
-                }
+                },
+                maxLines = 1
             )
         }
         Box(

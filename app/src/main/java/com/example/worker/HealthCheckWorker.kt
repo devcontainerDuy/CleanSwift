@@ -260,9 +260,12 @@ class HealthCheckWorker(
         ) {
             val isPluggedCharging = status == BatteryChargeStatus.CHARGING || status == BatteryChargeStatus.FULL
             if (!isPluggedCharging) {
-                // Reset full-charge cooldown once unplugged so the next charge cycle alerts cleanly
+                // Reset charge alert cooldowns once unplugged so the next charge cycle alerts cleanly
                 if (prefs.getLastChargeAlertTimestampMs() != 0L) {
                     prefs.setLastChargeAlertTimestampMs(0L)
+                }
+                if (prefs.getLastWeakChargerAlertTimestampMs() != 0L) {
+                    prefs.setLastWeakChargerAlertTimestampMs(0L)
                 }
                 return
             }

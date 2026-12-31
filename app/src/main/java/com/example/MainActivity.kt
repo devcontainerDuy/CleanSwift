@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -213,7 +214,13 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                         contentDescription = stringResource(dest.labelRes)
                                     )
                                 },
-                                label = { Text(text = stringResource(dest.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(dest.labelRes),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 colors = NavigationBarItemDefaults.colors(
                                     selectedIconColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                     selectedTextColor = MaterialTheme.colorScheme.primary,
@@ -251,7 +258,13 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                         contentDescription = stringResource(dest.labelRes)
                                     )
                                 },
-                                label = { Text(text = stringResource(dest.labelRes)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(dest.labelRes),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
                                 modifier = Modifier.testTag(dest.testTag)
                             )
                         }
@@ -378,10 +391,12 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
         }
     }
 
-    if (state.showResultDialog && state.latestResult != null) {
-        CleanResultDialog(
-            result = state.latestResult!!,
-            onDismiss = viewModel::dismissResultDialog
-        )
+    if (state.showResultDialog) {
+        state.latestResult?.let { result ->
+            CleanResultDialog(
+                result = result,
+                onDismiss = viewModel::dismissResultDialog
+            )
+        }
     }
 }

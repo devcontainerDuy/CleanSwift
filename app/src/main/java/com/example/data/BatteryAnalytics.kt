@@ -456,8 +456,10 @@ class ChargeSessionTracker {
             lastPercent = levelPercent
 
             val elapsedMin = ((nowMs - startTimeMs) / 60_000L).toInt().coerceAtLeast(0)
-            val deliveredCounter = if (startCounterMah != null && lastCounterMah != null) {
-                (lastCounterMah!! - startCounterMah!!).coerceAtLeast(0)
+            val startC = startCounterMah
+            val lastC = lastCounterMah
+            val deliveredCounter = if (startC != null && lastC != null) {
+                (lastC - startC).coerceAtLeast(0)
             } else {
                 0
             }
@@ -512,8 +514,10 @@ class ChargeSessionTracker {
         val deltaPct = lastPercent - startPercent
         if (deltaPct < 15) return null
 
-        val counterDelta = if (startCounterMah != null && lastCounterMah != null) {
-            lastCounterMah!! - startCounterMah!!
+        val startC = startCounterMah
+        val lastC = lastCounterMah
+        val counterDelta = if (startC != null && lastC != null) {
+            lastC - startC
         } else {
             -1
         }

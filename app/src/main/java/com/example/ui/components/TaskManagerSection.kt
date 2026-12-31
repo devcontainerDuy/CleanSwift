@@ -175,7 +175,10 @@ fun TaskManagerSection(
                     Text(
                         text = stringResource(R.string.task_mgr_title),
                         style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     if (taskState.hasPermission && allItems.isNotEmpty()) {
                         Surface(
@@ -724,7 +727,9 @@ fun TaskManagerSection(
                                         } else {
                                             stringResource(R.string.task_mgr_all_stopped)
                                         },
-                                        style = MaterialTheme.typography.labelLarge
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }

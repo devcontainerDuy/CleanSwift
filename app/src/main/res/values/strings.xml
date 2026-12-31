@@ -18,6 +18,8 @@
     <string name="health_good">Hoạt động ổn định</string>
     <string name="health_moderate">Nên dọn dẹp nhẹ</string>
     <string name="health_heavy">Cần tối ưu ngay</string>
+    <string name="health_detected_fmt">Phát hiện %1$s tệp tạm an toàn</string>
+    <string name="health_ready_hint">Sẵn sàng làm mới RAM &amp; bộ nhớ đệm</string>
 
     <!-- Actions -->
     <string name="action_quick_clean">Dọn nhanh</string>
@@ -268,6 +270,8 @@
     <string name="battery_calibration_sessions_fmt">Đã hiệu chuẩn từ %1$d phiên sạc hợp lệ (Δ ≥ 15%%)</string>
     <string name="battery_calibration_empty">Chưa có phiên sạc hiệu chuẩn. Khi sạc tăng ≥15%% (mở app theo dõi), độ chai sẽ chuẩn hơn dần.</string>
     <string name="battery_calibration_reset_btn">Đặt lại hiệu chuẩn</string>
+    <string name="battery_source_fmt">Nguồn: %1$s</string>
+    <string name="battery_est_design_fmt">Ước tính / Thiết kế: %1$s</string>
     <string name="battery_metric_current_smoothed">Dòng lọc nhiễu (TB)</string>
     <string name="battery_metric_current_avg_os">Dòng TB hệ thống</string>
     <string name="battery_metric_power_smoothed">Công suất TB: %1$s</string>

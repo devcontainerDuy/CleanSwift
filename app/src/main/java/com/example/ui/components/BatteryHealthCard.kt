@@ -135,7 +135,7 @@ fun BatteryHealthCard(
                         text = stringResource(R.string.battery_health_card_title),
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
@@ -150,6 +150,7 @@ fun BatteryHealthCard(
                         color = confColor,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
@@ -229,7 +230,7 @@ fun BatteryHealthCard(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (battery.capacitySourceLabel.isNotBlank()) {
                     Text(
-                        text = "Nguồn: ${battery.capacitySourceLabel}",
+                        text = stringResource(R.string.battery_source_fmt, battery.capacitySourceLabel),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -243,7 +244,7 @@ fun BatteryHealthCard(
                     }
                 }
                 Text(
-                    text = "Ước tính / Thiết kế: $capCompare",
+                    text = stringResource(R.string.battery_est_design_fmt, capCompare),
                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
                     color = MaterialTheme.colorScheme.onSurface
                 )

@@ -66,6 +66,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
 
     private var pollingJob: Job? = null
     private var isForeground: Boolean = false
+    private var snapshotGeneration: Long = 0L
 
     init {
         val defaultLowRam = repository.isLowRamHardware()
@@ -127,6 +128,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
             if (showSpinner) {
                 _uiState.update { it.copy(isScanning = true) }
             }
+            val reqGen = ++snapshotGeneration
             val current = _uiState.value
             val snap = collectSnapshotWithPrefs(
                 prefs = current.preferences,
@@ -148,8 +150,16 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 powerWatts = snap.battery.powerWatts
             )
             _uiState.update { state ->
+                if (reqGen < snapshotGeneration || state.isCleaning) {
+                    // Ignore stale snapshot if a newer refresh or clean finished in the meantime
+                    return@update state.copy(
+                        preferences = applyBatterySideEffects(state.preferences, batterySideEffects),
+                        isScanning = false,
+                        isInitialLoading = false
+                    )
+                }
                 val nextSelection = if (includeStorageScan || includeSafScan) {
-                    buildAutoSelection(snap, state.selection)
+                    buildAutoSelection(snap, state.snapshot, state.selection)
                 } else {
                     state.selection
                 }
@@ -264,8 +274,14 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         refreshSnapshot(showSpinner = false, includeStorageScan = false, includeSafScan = false)
     }
 
-    private fun buildAutoSelection(snap: SystemSnapshot, current: CleanSelection): CleanSelection {
+    private fun buildAutoSelection(
+        snap: SystemSnapshot,
+        previousSnap: SystemSnapshot,
+        current: CleanSelection
+    ): CleanSelection {
         val saf = snap.safSummary
+        val prevSaf = previousSnap.safSummary
+        val isNewSafFolder = saf?.treeUri != prevSaf?.treeUri
         val validIds = buildSet {
             snap.cacheItems.forEach { add(it.id) }
             saf?.junkBucket?.items?.forEach { add(it.id) }
@@ -273,11 +289,23 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
             saf?.residualBucket?.items?.forEach { add(it.id) }
             saf?.largeFilesBucket?.items?.forEach { add(it.id) }
         }
+
+        val newCache = snap.appCacheBytes > 0L
+        val prevCache = previousSnap.appCacheBytes > 0L
+        val newJunk = (saf?.junkBucket?.fileCount ?: 0) > 0
+        val prevJunk = (prevSaf?.junkBucket?.fileCount ?: 0) > 0
+        val newApk = (saf?.apkBucket?.fileCount ?: 0) > 0
+        val prevApk = (prevSaf?.apkBucket?.fileCount ?: 0) > 0
+        val newResidual = (saf?.residualBucket?.fileCount ?: 0) > 0
+        val prevResidual = (prevSaf?.residualBucket?.fileCount ?: 0) > 0
+
+        // Only auto-check categories that transition 0 -> >0 (or on a newly picked SAF folder)
+        // so categories the user manually unchecked stay unchecked across tab switches / rescans.
         return current.copy(
-            includeAppCache = snap.appCacheBytes > 0L,
-            includeSafJunk = (saf?.junkBucket?.fileCount ?: 0) > 0,
-            includeSafApk = (saf?.apkBucket?.fileCount ?: 0) > 0,
-            includeSafResidual = (saf?.residualBucket?.fileCount ?: 0) > 0,
+            includeAppCache = newCache && (current.includeAppCache || !prevCache),
+            includeSafJunk = newJunk && (current.includeSafJunk || !prevJunk || isNewSafFolder),
+            includeSafApk = newApk && (current.includeSafApk || !prevApk || isNewSafFolder),
+            includeSafResidual = newResidual && (current.includeSafResidual || !prevResidual || isNewSafFolder),
             // Never auto-select large files; user reviews & explicitly checks them
             includeSafLarge = current.includeSafLarge && (saf?.largeFilesBucket?.fileCount ?: 0) > 0,
             excludedItemIds = current.excludedItemIds.intersect(validIds)
@@ -411,21 +439,24 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 includeSafScan = selection.anySafSelected,
                 previousSnapshot = _uiState.value.snapshot
             )
+            snapshotGeneration++
+            val batterySideEffects = persistBatterySideEffects(freshSnapshot)
 
             _uiState.update { state ->
+                val updatedPrefs = applyBatterySideEffects(state.preferences, batterySideEffects).copy(
+                    lastCleanTimestampMs = result.timestampMs,
+                    totalFreedBytes = newTotal,
+                    history = newHistory
+                )
                 state.copy(
                     isCleaning = false,
                     cleanProgressLabel = "",
                     snapshot = freshSnapshot,
-                    selection = buildAutoSelection(freshSnapshot, state.selection),
+                    selection = buildAutoSelection(freshSnapshot, state.snapshot, state.selection),
                     telemetrySamples = appendSample(state.telemetrySamples, freshSnapshot),
                     latestResult = result,
                     showResultDialog = true,
-                    preferences = state.preferences.copy(
-                        lastCleanTimestampMs = result.timestampMs,
-                        totalFreedBytes = newTotal,
-                        history = newHistory
-                    )
+                    preferences = updatedPrefs
                 )
             }
         }
@@ -575,15 +606,17 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         val current = _uiState.value.preferences.selectedSafUri ?: return
         repository.releaseSafFolderPermission(current)
         preferencesStore.setSafUri(null)
-        _uiState.update {
-            it.copy(
-                preferences = it.preferences.copy(selectedSafUri = null),
-                snapshot = it.snapshot.copy(safSummary = null),
-                selection = it.selection.copy(
+        _uiState.update { state ->
+            val cacheIds = state.snapshot.cacheItems.map { it.id }.toSet()
+            state.copy(
+                preferences = state.preferences.copy(selectedSafUri = null),
+                snapshot = state.snapshot.copy(safSummary = null),
+                selection = state.selection.copy(
                     includeSafJunk = false,
                     includeSafApk = false,
                     includeSafResidual = false,
-                    includeSafLarge = false
+                    includeSafLarge = false,
+                    excludedItemIds = state.selection.excludedItemIds.intersect(cacheIds)
                 )
             )
         }
@@ -700,10 +733,14 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
             val result = repository.scanInstalledAppsCache()
             _uiState.update { state ->
                 val newItemsMap = result.items.associate { it.packageName to it.cacheBytes }
-                // Measure real cache drop when returning from Android App Info screen
+                // Measure real cache drop when returning from Android App Info screen.
+                // If result hit the top-N cap, ignore packages missing from the new list
+                // so an app pushed below rank #N isn't falsely counted as cleared.
+                val resultHitCap = result.items.size >= SystemMetricsRepository.DEFAULT_MAX_CACHE_APPS
                 val deltaFreed = if (hadPreviousScan && result.hasPermission) {
                     var sum = 0L
                     for ((pkg, prevBytes) in previousItemsMap) {
+                        if (resultHitCap && pkg !in newItemsMap) continue
                         val afterBytes = newItemsMap[pkg] ?: 0L
                         if (prevBytes > afterBytes && (prevBytes - afterBytes) >= 64L * 1024L) {
                             sum += (prevBytes - afterBytes)
@@ -941,6 +978,7 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                 if (!current.isCleaning && !current.isScanning) {
                     // Only re-scan internal storage & cache every 5th tick; NEVER walk SAF in timer loop
                     val doStorageRefresh = (tick % 5 == 0)
+                    val reqGen = ++snapshotGeneration
                     val snap = collectSnapshotWithPrefs(
                         prefs = current.preferences,
                         includeStorageScan = doStorageRefresh,
@@ -961,6 +999,11 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                         powerWatts = snap.battery.powerWatts
                     )
                     _uiState.update { state ->
+                        if (reqGen < snapshotGeneration || state.isCleaning) {
+                            return@update state.copy(
+                                preferences = applyBatterySideEffects(state.preferences, batterySideEffects)
+                            )
+                        }
                         state.copy(
                             snapshot = snap,
                             preferences = applyBatterySideEffects(state.preferences, batterySideEffects),
