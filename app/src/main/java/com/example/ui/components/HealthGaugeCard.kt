@@ -149,44 +149,18 @@ fun HealthGaugeCard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Lightweight arc ring (single Canvas draw pass, zero blur/overdraw)
-            Box(
-                modifier = Modifier
-                    .size(176.dp)
-                    .semantics { contentDescription = "$ringCd: ${snapshot.healthScore}/100" },
-                contentAlignment = Alignment.Center
-            ) {
-                val trackColor = semantic.trackBackground
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokePx = 14.dp.toPx()
-                    val inset = strokePx / 2f
-                    val arcSize = Size(size.width - strokePx, size.height - strokePx)
-                    val topLeft = Offset(inset, inset)
-
-                    drawArc(
-                        color = trackColor,
-                        startAngle = 140f,
-                        sweepAngle = 260f,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                    )
-                    drawArc(
-                        color = accentColor,
-                        startAngle = 140f,
-                        sweepAngle = 260f * sweepFraction,
-                        useCenter = false,
-                        topLeft = topLeft,
-                        size = arcSize,
-                        style = Stroke(width = strokePx, cap = StrokeCap.Round)
-                    )
-                }
-
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            if (ultraLiteMode) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .semantics { contentDescription = "$ringCd: ${snapshot.healthScore}/100" },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     Text(
                         text = snapshot.healthScore.toString(),
-                        style = MaterialTheme.typography.displayLarge,
+                        style = MaterialTheme.typography.displayMedium.copy(fontWeight = FontWeight.Bold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
@@ -195,6 +169,64 @@ fun HealthGaugeCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = { targetFraction },
+                        modifier = Modifier
+                            .fillMaxWidth(0.75f)
+                            .height(8.dp),
+                        color = accentColor,
+                        trackColor = semantic.trackBackground,
+                        strokeCap = StrokeCap.Round
+                    )
+                }
+            } else {
+                // Lightweight arc ring (single Canvas draw pass, zero blur/overdraw)
+                Box(
+                    modifier = Modifier
+                        .size(164.dp)
+                        .semantics { contentDescription = "$ringCd: ${snapshot.healthScore}/100" },
+                    contentAlignment = Alignment.Center
+                ) {
+                    val trackColor = semantic.trackBackground
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val strokePx = 13.dp.toPx()
+                        val inset = strokePx / 2f
+                        val arcSize = Size(size.width - strokePx, size.height - strokePx)
+                        val topLeft = Offset(inset, inset)
+
+                        drawArc(
+                            color = trackColor,
+                            startAngle = 140f,
+                            sweepAngle = 260f,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                        drawArc(
+                            color = accentColor,
+                            startAngle = 140f,
+                            sweepAngle = 260f * sweepFraction,
+                            useCenter = false,
+                            topLeft = topLeft,
+                            size = arcSize,
+                            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                        )
+                    }
+
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(
+                            text = snapshot.healthScore.toString(),
+                            style = MaterialTheme.typography.displayLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.health_score_label),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
                 }
             }
 

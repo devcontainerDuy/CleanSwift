@@ -6,8 +6,11 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -26,6 +29,7 @@ import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.DisplaySettings
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Power
@@ -57,10 +61,14 @@ import com.example.R
 import com.example.data.FormatUtils
 import com.example.data.SystemPreferences
 import com.example.model.AppPreferences
+import com.example.model.DisplayRefreshInfo
+import com.example.model.RefreshHudPosition
 import com.example.model.SystemSnapshot
 import com.example.model.ThemeMode
+import com.example.ui.components.refreshHudPositionLabel
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.TinhGonTheme
+import kotlin.math.roundToInt
 
 private enum class AlertPermissionTarget {
     SMART_ALERTS,
@@ -72,8 +80,11 @@ private enum class AlertPermissionTarget {
 fun SettingsScreen(
     snapshot: SystemSnapshot,
     preferences: AppPreferences,
+    refreshInfo: DisplayRefreshInfo,
     onToggleUltraLite: (Boolean) -> Unit,
     onToggleAutoTrim: (Boolean) -> Unit,
+    onToggleRefreshRateHud: (Boolean) -> Unit,
+    onSelectRefreshRateHudPosition: (RefreshHudPosition) -> Unit,
     onToggleSmartAlerts: (Boolean) -> Unit,
     onToggleChargeAlert: (Boolean) -> Unit,
     onSelectChargeTarget: (Int) -> Unit,
@@ -190,6 +201,94 @@ fun SettingsScreen(
             }
         }
 
+        // Display & Refresh Rate HUD
+        item(key = "display_refresh_section") {
+            val currentHzInt = refreshInfo.currentHz.roundToInt().coerceAtLeast(1)
+            Text(
+                text = stringResource(R.string.settings_section_display_refresh),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, semantic.cardBorder),
+                tonalElevation = 0.dp
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    SwitchSettingRow(
+                        icon = Icons.Rounded.DisplaySettings,
+                        title = stringResource(R.string.settings_refresh_hud_title),
+                        description = stringResource(R.string.settings_refresh_hud_desc, currentHzInt),
+                        checked = preferences.showRefreshRateHud,
+                        onCheckedChange = onToggleRefreshRateHud,
+                        testTag = "refresh_rate_hud_switch"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.settings_refresh_hud_position),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            HudCornerOptionChip(
+                                position = RefreshHudPosition.TOP_LEFT,
+                                selected = preferences.refreshRateHudPosition == RefreshHudPosition.TOP_LEFT,
+                                onClick = { onSelectRefreshRateHudPosition(RefreshHudPosition.TOP_LEFT) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("hud_pos_top_left")
+                            )
+                            HudCornerOptionChip(
+                                position = RefreshHudPosition.TOP_RIGHT,
+                                selected = preferences.refreshRateHudPosition == RefreshHudPosition.TOP_RIGHT,
+                                onClick = { onSelectRefreshRateHudPosition(RefreshHudPosition.TOP_RIGHT) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("hud_pos_top_right")
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            HudCornerOptionChip(
+                                position = RefreshHudPosition.BOTTOM_LEFT,
+                                selected = preferences.refreshRateHudPosition == RefreshHudPosition.BOTTOM_LEFT,
+                                onClick = { onSelectRefreshRateHudPosition(RefreshHudPosition.BOTTOM_LEFT) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("hud_pos_bottom_left")
+                            )
+                            HudCornerOptionChip(
+                                position = RefreshHudPosition.BOTTOM_RIGHT,
+                                selected = preferences.refreshRateHudPosition == RefreshHudPosition.BOTTOM_RIGHT,
+                                onClick = { onSelectRefreshRateHudPosition(RefreshHudPosition.BOTTOM_RIGHT) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("hud_pos_bottom_right")
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.settings_refresh_hud_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
         // Battery & Charge Alerts (#5)
         item(key = "battery_alerts_section") {
             Text(
@@ -266,6 +365,12 @@ fun SettingsScreen(
 
         // Theme Selector
         item(key = "theme_section") {
+            Text(
+                text = stringResource(R.string.settings_theme_title),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
@@ -276,14 +381,8 @@ fun SettingsScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp)
+                        .padding(14.dp)
                 ) {
-                    Text(
-                        text = stringResource(R.string.settings_theme_title),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -488,6 +587,11 @@ fun SettingsScreen(
                         stringResource(R.string.device_app_footprint),
                         FormatUtils.formatBytes(snapshot.appRamBytes)
                     )
+                    Text(
+                        text = stringResource(R.string.settings_app_ram_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
@@ -514,12 +618,18 @@ private fun SwitchSettingRow(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(22.dp)
-        )
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            modifier = Modifier.size(36.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.padding(8.dp)
+            )
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -574,6 +684,71 @@ private fun ThemeOptionChip(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 4.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun HudCornerOptionChip(
+    position: RefreshHudPosition,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val semantic = TinhGonTheme.semantic
+    val accent = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+    val dotAlignment = when (position) {
+        RefreshHudPosition.TOP_LEFT -> Alignment.TopStart
+        RefreshHudPosition.TOP_RIGHT -> Alignment.TopEnd
+        RefreshHudPosition.BOTTOM_LEFT -> Alignment.BottomStart
+        RefreshHudPosition.BOTTOM_RIGHT -> Alignment.BottomEnd
+    }
+
+    Surface(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) MaterialTheme.colorScheme.primary else semantic.cardBorder
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .border(
+                        width = 1.25.dp,
+                        color = accent.copy(alpha = 0.75f),
+                        shape = RoundedCornerShape(4.dp)
+                    )
+                    .padding(2.dp),
+                contentAlignment = dotAlignment
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(accent)
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = refreshHudPositionLabel(position),
+                style = MaterialTheme.typography.labelLarge,
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

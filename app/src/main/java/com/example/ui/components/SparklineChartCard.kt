@@ -71,6 +71,7 @@ fun SparklineChartCard(
     customBadge: ChartBadge? = null,
     extraControls: (@Composable () -> Unit)? = null,
     compareByMagnitudeWhenNegative: Boolean = false,
+    ultraLiteMode: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val semantic = TinhGonTheme.semantic
@@ -83,7 +84,8 @@ fun SparklineChartCard(
         warningThreshold != null && values.any { it >= warningThreshold }
     }
 
-    val yBounds = remember(values, minAxisFloor, maxAxisCeil, minVal, maxVal) {
+    val yBounds = remember(values, minAxisFloor, maxAxisCeil, minVal, maxVal, ultraLiteMode) {
+        if (ultraLiteMode) return@remember minAxisFloor to maxAxisCeil
         val loPad = when {
             minVal == null -> 2f
             minVal < -100f -> 40f
@@ -96,10 +98,10 @@ fun SparklineChartCard(
         lo to max(hi, lo + 2f)
     }
 
-    // Reused Path instances across recompositions/frames (zero per-frame Path allocations)
-    val linePath = remember { Path() }
-    val fillPath = remember { Path() }
-    val dashEffect = remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
+    // Reused Path instances across recompositions/frames (skipped completely in Ultra-Lite static mode)
+    val linePath = if (ultraLiteMode) null else remember { Path() }
+    val fillPath = if (ultraLiteMode) null else remember { Path() }
+    val dashEffect = if (ultraLiteMode) null else remember { PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f) }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -207,150 +209,163 @@ fun SparklineChartCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
-
-            // Lightweight Canvas chart
-            val trackColor = semantic.trackBackground
-            val warnColor = semantic.heavy
-            val surfaceColor = MaterialTheme.colorScheme.surface
-
-            Canvas(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(116.dp)
-                    .semantics { contentDescription = "$chartCd: $title" }
-            ) {
-                val w = size.width
-                val h = size.height
-                val padTop = 8.dp.toPx()
-                val padBottom = 8.dp.toPx()
-                val plotH = (h - padTop - padBottom).coerceAtLeast(1f)
-                val (yMin, yMax) = yBounds
-                val span = (yMax - yMin).coerceAtLeast(0.5f)
-
-                fun yFor(value: Float): Float {
-                    val norm = ((value - yMin) / span).coerceIn(0f, 1f)
-                    return padTop + plotH * (1f - norm)
-                }
-
-                // Subtle horizontal baseline grid (top, middle, bottom)
-                for (i in 0..2) {
-                    val y = padTop + plotH * (i / 2f)
-                    drawLine(
-                        color = trackColor,
-                        start = Offset(0f, y),
-                        end = Offset(w, y),
-                        strokeWidth = 1.dp.toPx()
-                    )
-                }
-
-                // Zero reference line when chart crosses negative and positive values
-                if (yMin < 0f && yMax > 0f) {
-                    val zeroY = yFor(0f)
-                    drawLine(
-                        color = accentColor.copy(alpha = 0.25f),
-                        start = Offset(0f, zeroY),
-                        end = Offset(w, zeroY),
-                        strokeWidth = 1.dp.toPx(),
-                        pathEffect = dashEffect
-                    )
-                }
-
-                // Warning threshold dashed line when inside visible range
-                if (warningThreshold != null && warningThreshold in yMin..yMax) {
-                    val warnY = yFor(warningThreshold)
-                    drawLine(
-                        color = warnColor.copy(alpha = 0.55f),
-                        start = Offset(0f, warnY),
-                        end = Offset(w, warnY),
-                        strokeWidth = 1.2.dp.toPx(),
-                        pathEffect = dashEffect
-                    )
-                }
-
-                if (values.isEmpty()) return@Canvas
-
-                if (values.size == 1) {
-                    val y = yFor(values[0])
-                    drawLine(
-                        color = accentColor.copy(alpha = 0.4f),
-                        start = Offset(0f, y),
-                        end = Offset(w, y),
-                        strokeWidth = 2.dp.toPx(),
-                        pathEffect = dashEffect
-                    )
-                    val dotColor = if (warningThreshold != null && values[0] >= warningThreshold) {
-                        warnColor
-                    } else {
-                        accentColor
-                    }
-                    drawCircle(color = dotColor, radius = 4.5.dp.toPx(), center = Offset(w, y))
-                    return@Canvas
-                }
-
-                val stepX = w / (values.size - 1).toFloat()
-                linePath.reset()
-                fillPath.reset()
-
-                values.forEachIndexed { idx, v ->
-                    val x = idx * stepX
-                    val y = yFor(v)
-                    if (idx == 0) {
-                        linePath.moveTo(x, y)
-                        fillPath.moveTo(x, h - padBottom)
-                        fillPath.lineTo(x, y)
-                    } else {
-                        linePath.lineTo(x, y)
-                        fillPath.lineTo(x, y)
-                    }
-                }
-                fillPath.lineTo(w, h - padBottom)
-                fillPath.close()
-
-                drawPath(
-                    path = fillPath,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(
-                            accentColor.copy(alpha = 0.22f),
-                            accentColor.copy(alpha = 0.0f)
-                        ),
-                        startY = padTop,
-                        endY = h - padBottom
-                    )
+            if (ultraLiteMode) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.monitor_chart_static_note),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f)
                 )
+                Spacer(modifier = Modifier.height(8.dp))
+            } else {
+                Spacer(modifier = Modifier.height(14.dp))
 
-                drawPath(
-                    path = linePath,
-                    color = accentColor,
-                    style = Stroke(
-                        width = 2.4.dp.toPx(),
-                        cap = StrokeCap.Round,
-                        join = StrokeJoin.Round
-                    )
-                )
+                // Lightweight Canvas chart
+                val trackColor = semantic.trackBackground
+                val warnColor = semantic.heavy
+                val surfaceColor = MaterialTheme.colorScheme.surface
+                val activeLinePath = linePath ?: return@Column
+                val activeFillPath = fillPath ?: return@Column
+                val activeDashEffect = dashEffect ?: return@Column
 
-                // Highlight spike dots
-                if (warningThreshold != null) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(116.dp)
+                        .semantics { contentDescription = "$chartCd: $title" }
+                ) {
+                    val w = size.width
+                    val h = size.height
+                    val padTop = 8.dp.toPx()
+                    val padBottom = 8.dp.toPx()
+                    val plotH = (h - padTop - padBottom).coerceAtLeast(1f)
+                    val (yMin, yMax) = yBounds
+                    val span = (yMax - yMin).coerceAtLeast(0.5f)
+
+                    fun yFor(value: Float): Float {
+                        val norm = ((value - yMin) / span).coerceIn(0f, 1f)
+                        return padTop + plotH * (1f - norm)
+                    }
+
+                    // Subtle horizontal baseline grid (top, middle, bottom)
+                    for (i in 0..2) {
+                        val y = padTop + plotH * (i / 2f)
+                        drawLine(
+                            color = trackColor,
+                            start = Offset(0f, y),
+                            end = Offset(w, y),
+                            strokeWidth = 1.dp.toPx()
+                        )
+                    }
+
+                    // Zero reference line when chart crosses negative and positive values
+                    if (yMin < 0f && yMax > 0f) {
+                        val zeroY = yFor(0f)
+                        drawLine(
+                            color = accentColor.copy(alpha = 0.25f),
+                            start = Offset(0f, zeroY),
+                            end = Offset(w, zeroY),
+                            strokeWidth = 1.dp.toPx(),
+                            pathEffect = activeDashEffect
+                        )
+                    }
+
+                    // Warning threshold dashed line when inside visible range
+                    if (warningThreshold != null && warningThreshold in yMin..yMax) {
+                        val warnY = yFor(warningThreshold)
+                        drawLine(
+                            color = warnColor.copy(alpha = 0.55f),
+                            start = Offset(0f, warnY),
+                            end = Offset(w, warnY),
+                            strokeWidth = 1.2.dp.toPx(),
+                            pathEffect = activeDashEffect
+                        )
+                    }
+
+                    if (values.isEmpty()) return@Canvas
+
+                    if (values.size == 1) {
+                        val y = yFor(values[0])
+                        drawLine(
+                            color = accentColor.copy(alpha = 0.4f),
+                            start = Offset(0f, y),
+                            end = Offset(w, y),
+                            strokeWidth = 2.dp.toPx(),
+                            pathEffect = activeDashEffect
+                        )
+                        val dotColor = if (warningThreshold != null && values[0] >= warningThreshold) {
+                            warnColor
+                        } else {
+                            accentColor
+                        }
+                        drawCircle(color = dotColor, radius = 4.5.dp.toPx(), center = Offset(w, y))
+                        return@Canvas
+                    }
+
+                    val stepX = w / (values.size - 1).toFloat()
+                    activeLinePath.reset()
+                    activeFillPath.reset()
+
                     values.forEachIndexed { idx, v ->
-                        if (v >= warningThreshold && idx < values.lastIndex) {
-                            drawCircle(
-                                color = warnColor,
-                                radius = 3.2.dp.toPx(),
-                                center = Offset(idx * stepX, yFor(v))
-                            )
+                        val x = idx * stepX
+                        val y = yFor(v)
+                        if (idx == 0) {
+                            activeLinePath.moveTo(x, y)
+                            activeFillPath.moveTo(x, h - padBottom)
+                            activeFillPath.lineTo(x, y)
+                        } else {
+                            activeLinePath.lineTo(x, y)
+                            activeFillPath.lineTo(x, y)
                         }
                     }
+                    activeFillPath.lineTo(w, h - padBottom)
+                    activeFillPath.close()
+
+                    drawPath(
+                        path = activeFillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                accentColor.copy(alpha = 0.22f),
+                                accentColor.copy(alpha = 0.0f)
+                            ),
+                            startY = padTop,
+                            endY = h - padBottom
+                        )
+                    )
+
+                    drawPath(
+                        path = activeLinePath,
+                        color = accentColor,
+                        style = Stroke(
+                            width = 2.4.dp.toPx(),
+                            cap = StrokeCap.Round,
+                            join = StrokeJoin.Round
+                        )
+                    )
+
+                    // Highlight spike dots
+                    if (warningThreshold != null) {
+                        values.forEachIndexed { idx, v ->
+                            if (v >= warningThreshold && idx < values.lastIndex) {
+                                drawCircle(
+                                    color = warnColor,
+                                    radius = 3.2.dp.toPx(),
+                                    center = Offset(idx * stepX, yFor(v))
+                                )
+                            }
+                        }
+                    }
+
+                    // Latest value indicator dot
+                    val lastV = values.last()
+                    val lastOffset = Offset(w, yFor(lastV))
+                    val dotColor = if (warningThreshold != null && lastV >= warningThreshold) warnColor else accentColor
+                    drawCircle(color = surfaceColor, radius = 5.5.dp.toPx(), center = lastOffset)
+                    drawCircle(color = dotColor, radius = 3.8.dp.toPx(), center = lastOffset)
                 }
 
-                // Latest value indicator dot
-                val lastV = values.last()
-                val lastOffset = Offset(w, yFor(lastV))
-                val dotColor = if (warningThreshold != null && lastV >= warningThreshold) warnColor else accentColor
-                drawCircle(color = surfaceColor, radius = 5.5.dp.toPx(), center = lastOffset)
-                drawCircle(color = dotColor, radius = 3.8.dp.toPx(), center = lastOffset)
+                Spacer(modifier = Modifier.height(10.dp))
             }
-
-            Spacer(modifier = Modifier.height(10.dp))
 
             if (values.isEmpty() && !emptyHint.isNullOrBlank()) {
                 Text(

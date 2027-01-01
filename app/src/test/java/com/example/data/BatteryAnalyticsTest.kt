@@ -204,5 +204,80 @@ class BatteryAnalyticsTest {
         assertTrue(result.finalizedSession!!.usedChargeCounter)
     }
 
+    @Test
+    fun resolveMinutesToFull_prefersAndroidOsEstimateWhenValid() {
+        val (mins, source) = BatteryAnalytics.resolveMinutesToFull(
+            levelPercent = 60,
+            fullCapacityMah = 5000,
+            chargeCurrentMa = 1500,
+            powerSource = com.example.model.BatteryPowerSource.AC,
+            osChargeTimeMs = 42L * 60_000L,
+            activeSession = null
+        )
+        assertEquals(42, mins)
+        assertEquals("Theo hệ thống Android", source)
+    }
+
+    @Test
+    fun estimateMinutesToTargetCcCv_doesNotInflateWeakUsbCharger() {
+        val minsUsb = BatteryAnalytics.estimateMinutesToTargetCcCv(
+            levelPercent = 90,
+            targetPercent = 100,
+            fullCapacityMah = 4000,
+            chargeCurrentMa = 500,
+            powerSource = com.example.model.BatteryPowerSource.USB
+        )
+        assertNotNull(minsUsb)
+        assertTrue("USB 500mA from 90% should take >= 70 min, got $minsUsb", (minsUsb ?: 0) >= 70)
+    }
+
+    @Test
+    fun normalizeChargeCounterMah_handlesMicroAndMilliAmpHourOems() {
+        assertEquals(4200, BatteryAnalytics.normalizeChargeCounterMah(4_200_000, levelPercent = 85))
+        assertEquals(4200, BatteryAnalytics.normalizeChargeCounterMah(4200, levelPercent = 85))
+        assertNull(BatteryAnalytics.normalizeChargeCounterMah(0, levelPercent = 50))
+    }
+
+    @Test
+    fun chargeSessionTracker_recordsPeakSpeedAvgAndDuration() {
+        val tracker = ChargeSessionTracker()
+        val t0 = 1_000_000L
+        tracker.update(
+            nowMs = t0,
+            status = BatteryChargeStatus.CHARGING,
+            levelPercent = 25,
+            chargeCounterMah = 1200,
+            chargeCurrentMa = 1800,
+            instantCurrentMa = 1900,
+            chargePowerWatts = 7.8f
+        )
+        val mid = tracker.update(
+            nowMs = t0 + 900_000L, // 15 min
+            status = BatteryChargeStatus.CHARGING,
+            levelPercent = 45,
+            chargeCounterMah = 2100,
+            chargeCurrentMa = 2600,
+            instantCurrentMa = 3400,
+            chargePowerWatts = 14.5f
+        )
+        assertEquals(3400, mid.activeSession?.peakCurrentMa)
+        assertEquals(14.5f, mid.activeSession?.peakPowerWatts ?: 0f, 0.01f)
+
+        val end = tracker.update(
+            nowMs = t0 + 1_800_000L, // 30 min
+            status = BatteryChargeStatus.DISCHARGING,
+            levelPercent = 55,
+            chargeCounterMah = 2550,
+            chargeCurrentMa = -350
+        )
+        val session = end.finalizedSession
+        assertNotNull(session)
+        assertEquals(30, session?.deltaPercent)
+        assertEquals(30, session?.durationMinutes)
+        assertEquals(3400, session?.peakCurrentMa)
+        assertEquals(14.5f, session?.peakPowerWatts ?: 0f, 0.01f)
+        assertEquals(2700, session?.avgCurrentMa)
+    }
+
     private fun BatteryCapacityEstimate.estimatedHealthOrNull(): Int? = healthPercent
 }

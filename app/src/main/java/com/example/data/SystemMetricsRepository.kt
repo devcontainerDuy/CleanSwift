@@ -75,8 +75,8 @@ class SystemMetricsRepository(private val context: Context) {
     private var cachedSysfsFullCapacityMah: Int? = null
     private var cachedSysfsFullCapacityAtMs: Long = 0L
 
-    // Stateful battery smoothing & Coulomb-counting charge session tracker
-    private val currentSmoother = RollingCurrentSmoother(maxWindowSize = 10)
+    // Stateful battery smoothing (24 samples ~ 60–108s) & Coulomb-counting charge session tracker
+    private val currentSmoother = RollingCurrentSmoother(maxWindowSize = 24)
     private val chargeSessionTracker = ChargeSessionTracker()
     @Volatile private var detectedCurrentUnitIsMicroAmps: Boolean? = null
     @Volatile private var pendingFinalizedChargeSession: BatteryChargeSession? = null
@@ -95,6 +95,10 @@ class SystemMetricsRepository(private val context: Context) {
     }
 
     private val cpuCores: Int = Runtime.getRuntime().availableProcessors().coerceAtLeast(1)
+    private val batteryChangedFilter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+    private val cachedDeviceModel: String = buildDeviceName()
+    private val cachedAndroidVersionLabel: String =
+        "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
 
     fun isLowRamHardware(): Boolean {
         val memInfo = ActivityManager.MemoryInfo()
@@ -187,10 +191,8 @@ class SystemMetricsRepository(private val context: Context) {
             batteryTempCelsius = tempCelsius,
             thermalLevel = thermalLevel,
             battery = battery,
-            deviceModel = previousSnapshot?.deviceModel?.ifBlank { buildDeviceName() } ?: buildDeviceName(),
-            androidVersionLabel = previousSnapshot?.androidVersionLabel?.ifBlank {
-                "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
-            } ?: "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+            deviceModel = cachedDeviceModel,
+            androidVersionLabel = cachedAndroidVersionLabel,
             safSummary = safSummary,
             healthScore = healthScore,
             timestampMs = System.currentTimeMillis()
@@ -366,6 +368,15 @@ class SystemMetricsRepository(private val context: Context) {
         val javaHeapUsed = (runtime.totalMemory() - runtime.freeMemory()).coerceAtLeast(0L)
         val nativeHeapUsed = Debug.getNativeHeapAllocatedSize().coerceAtLeast(0L)
         return javaHeapUsed + nativeHeapUsed
+    }
+
+    /**
+     * Triggers one cooperative GC pass off the main thread when entering Ultra-Lite mode
+     * so uncollected ART garbage does not inflate the app's measured memory badge.
+     */
+    suspend fun trimOwnHeapLight(): Long = withContext(Dispatchers.IO) {
+        Runtime.getRuntime().gc()
+        readOwnAppMemoryBytes()
     }
 
     private fun getCacheRoots(): List<File> {
@@ -572,7 +583,7 @@ class SystemMetricsRepository(private val context: Context) {
             if (!file.canRead()) return null
             val firstLine = file.bufferedReader().use { it.readLine() } ?: return null
             if (!firstLine.startsWith("cpu ")) return null
-            val parts = firstLine.trim().split(Regex("\\s+"))
+            val parts = firstLine.trim().split(WHITESPACE_REGEX)
             if (parts.size < 5) return null
             val user = parts[1].toLong()
             val nice = parts[2].toLong()
@@ -650,7 +661,7 @@ class SystemMetricsRepository(private val context: Context) {
 
     private fun readBatteryTemperatureCelsius(): Float? {
         return try {
-            val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val intent = appContext.registerReceiver(null, batteryChangedFilter)
             val rawTenths = intent?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
                 ?: Int.MIN_VALUE
             if (rawTenths == Int.MIN_VALUE || rawTenths <= 0) null else rawTenths / 10f
@@ -664,7 +675,7 @@ class SystemMetricsRepository(private val context: Context) {
         calibratedSessions: List<BatteryChargeSession>
     ): BatteryTelemetry {
         return try {
-            val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val intent = appContext.registerReceiver(null, batteryChangedFilter)
             if (intent == null) return BatteryTelemetry()
 
             val nowMs = System.currentTimeMillis()
@@ -739,13 +750,15 @@ class SystemMetricsRepository(private val context: Context) {
             )
 
             val smoothedFromWindow = currentSmoother.addAndSmooth(currentNowMa, status)
-            // Prefer trimmed rolling average once we have ≥2 samples; blend OEM current_average if sane
+            // Keep blending the OS fuel-gauge average (CURRENT_AVERAGE) whenever sane so short CPU spikes
+            // don't skew remaining-time or charging ETA diagnostics.
             val currentSmoothedMa = when {
                 smoothedFromWindow != null && currentAvgRawMa != null -> {
                     val ratio = kotlin.math.abs(currentAvgRawMa).toFloat() /
                         kotlin.math.abs(smoothedFromWindow).coerceAtLeast(1).toFloat()
-                    if (ratio in 0.4f..2.2f && currentSmoother.sampleCount() < 5) {
-                        ((smoothedFromWindow + currentAvgRawMa) / 2f).roundToInt()
+                    if (ratio in 0.35f..2.8f) {
+                        val avgWeight = if (status == BatteryChargeStatus.DISCHARGING) 0.6f else 0.5f
+                        (smoothedFromWindow * (1f - avgWeight) + currentAvgRawMa * avgWeight).roundToInt()
                     } else {
                         smoothedFromWindow
                     }
@@ -759,16 +772,18 @@ class SystemMetricsRepository(private val context: Context) {
 
             val chargeCounterMah = batteryManager?.let { bm ->
                 val rawCounter = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER)
-                if (rawCounter != Int.MIN_VALUE && rawCounter > 0) rawCounter / 1000 else null
+                BatteryAnalytics.normalizeChargeCounterMah(rawCounter, levelPercent)
             }
 
-            // Track live charging session for Coulomb-counting capacity calibration
+            // Track live charging session for Coulomb-counting capacity calibration & peak speed history
             val sessionUpdate = chargeSessionTracker.update(
                 nowMs = nowMs,
                 status = status,
                 levelPercent = levelPercent,
                 chargeCounterMah = chargeCounterMah,
-                chargeCurrentMa = currentSmoothedMa ?: currentNowMa
+                chargeCurrentMa = currentSmoothedMa ?: currentNowMa,
+                instantCurrentMa = currentNowMa?.takeIf { it in 30..25_000 },
+                chargePowerWatts = powerSignedWatts?.takeIf { it > 0f }
             )
             val updatedSessions = if (sessionUpdate.finalizedSession != null) {
                 pendingFinalizedChargeSession = sessionUpdate.finalizedSession
@@ -798,30 +813,55 @@ class SystemMetricsRepository(private val context: Context) {
                 capacityEstimate.fullMah ?: effectiveDesignMah
             }
 
-            // Wait for at least 2 samples when discharging/charging so ETA doesn't jump wildly on tick 1
-            val effectiveCurrentForEta = currentSmoothedMa ?: currentAvgRawMa ?: currentNowMa
-            val etaIsStabilizing = (status == BatteryChargeStatus.CHARGING || status == BatteryChargeStatus.DISCHARGING) &&
-                currentSmoother.sampleCount() < 2 &&
-                currentAvgRawMa == null
-
-            val estimatedMinutesToFull = if (status == BatteryChargeStatus.CHARGING && levelPercent in 0..99 && !etaIsStabilizing) {
-                BatteryAnalytics.estimateMinutesToTargetCcCv(
-                    levelPercent = levelPercent,
-                    targetPercent = 100,
-                    fullCapacityMah = fullCapacityForEstimate,
-                    chargeCurrentMa = effectiveCurrentForEta
-                )
+            val osChargeTimeMs = if (status == BatteryChargeStatus.CHARGING && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                runCatching { batteryManager?.computeChargeTimeRemaining() }.getOrNull()?.takeIf { it > 0L }
             } else {
                 null
             }
 
-            val estimatedMinutesTo80 = if (status == BatteryChargeStatus.CHARGING && levelPercent in 0..79 && !etaIsStabilizing) {
-                BatteryAnalytics.estimateMinutesToTargetCcCv(
+            val effectiveCurrentForEta = currentSmoothedMa ?: currentAvgRawMa ?: currentNowMa
+            val hasOsChargeTime = osChargeTimeMs != null && (osChargeTimeMs / 60_000L) in 1L..960L
+            // Show OS charge time immediately on tick 1; otherwise wait briefly for 2 samples unless hardware avg exists
+            val etaIsStabilizing = when (status) {
+                BatteryChargeStatus.CHARGING ->
+                    !hasOsChargeTime && currentSmoother.sampleCount() < 2 && currentAvgRawMa == null
+                BatteryChargeStatus.DISCHARGING ->
+                    currentSmoother.sampleCount() < 2 && currentAvgRawMa == null
+                else -> false
+            }
+
+            val (estimatedMinutesToFull, etaSourceLabel) = if (status == BatteryChargeStatus.CHARGING && levelPercent in 0..99 && !etaIsStabilizing) {
+                BatteryAnalytics.resolveMinutesToFull(
                     levelPercent = levelPercent,
-                    targetPercent = 80,
                     fullCapacityMah = fullCapacityForEstimate,
-                    chargeCurrentMa = effectiveCurrentForEta
+                    chargeCurrentMa = effectiveCurrentForEta,
+                    powerSource = powerSource,
+                    osChargeTimeMs = osChargeTimeMs,
+                    activeSession = sessionUpdate.activeSession
                 )
+            } else if (status == BatteryChargeStatus.DISCHARGING && !etaIsStabilizing) {
+                null to "Đo khi đang bật màn hình"
+            } else {
+                null to ""
+            }
+
+            val estimatedMinutesTo80 = if (status == BatteryChargeStatus.CHARGING && levelPercent in 0..79 && !etaIsStabilizing) {
+                if (estimatedMinutesToFull != null && hasOsChargeTime) {
+                    val pctTo80 = (80 - levelPercent).coerceAtLeast(1)
+                    // Account for the slower 80..100% CV tail when scaling OS full-time down to 80%
+                    val effectiveTailUnits = pctTo80.toFloat() + 20f * 1.55f
+                    ((estimatedMinutesToFull.toFloat() * pctTo80.toFloat()) / effectiveTailUnits)
+                        .roundToInt()
+                        .coerceIn(1, estimatedMinutesToFull)
+                } else {
+                    BatteryAnalytics.estimateMinutesToTargetCcCv(
+                        levelPercent = levelPercent,
+                        targetPercent = 80,
+                        fullCapacityMah = fullCapacityForEstimate,
+                        chargeCurrentMa = effectiveCurrentForEta,
+                        powerSource = powerSource
+                    )
+                }
             } else {
                 null
             }
@@ -874,6 +914,7 @@ class SystemMetricsRepository(private val context: Context) {
                 estimatedMinutesRemaining = estimatedMinutesRemaining,
                 drainPercentPerHour = drainPercentPerHour,
                 etaIsStabilizing = etaIsStabilizing,
+                etaSourceLabel = etaSourceLabel,
                 healthConfidence = capacityEstimate.confidence,
                 dualCellSuspected = capacityEstimate.dualCellSuspected,
                 calibratedSessionCount = updatedSessions.count { it.deltaPercent >= 15 },
@@ -1500,6 +1541,7 @@ class SystemMetricsRepository(private val context: Context) {
         )
         private val APK_EXTENSIONS = listOf(".apk", ".apks", ".xapk")
         private val RESIDUAL_EXTENSIONS = listOf(".part", ".crdownload", ".download", ".partial")
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
 }
 

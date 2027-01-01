@@ -7,11 +7,29 @@ enum class AppTab {
     SETTINGS
 }
 
+enum class CleanSubTab {
+    STORAGE,
+    APP_CACHE,
+    RAM_TASKS
+}
+
 enum class ThemeMode {
     SYSTEM,
     LIGHT,
     DARK
 }
+
+enum class RefreshHudPosition {
+    TOP_LEFT,
+    TOP_RIGHT,
+    BOTTOM_LEFT,
+    BOTTOM_RIGHT
+}
+
+data class DisplayRefreshInfo(
+    val currentHz: Float = 60f,
+    val supportedHzList: List<Int> = emptyList()
+)
 
 enum class ThermalLevel {
     COOL,
@@ -191,7 +209,11 @@ data class BatteryChargeSession(
     val endPercent: Int,
     val deliveredMah: Int,
     val estimatedFullMah: Int,
-    val usedChargeCounter: Boolean
+    val usedChargeCounter: Boolean,
+    val peakCurrentMa: Int = 0,
+    val peakPowerWatts: Float = 0f,
+    val avgCurrentMa: Int = 0,
+    val durationMinutes: Int = 0
 ) {
     val deltaPercent: Int get() = (endPercent - startPercent).coerceAtLeast(0)
 }
@@ -201,7 +223,9 @@ data class ActiveChargeSession(
     val currentPercent: Int,
     val deliveredMah: Int,
     val avgCurrentMa: Int,
-    val elapsedMinutes: Int
+    val elapsedMinutes: Int,
+    val peakCurrentMa: Int = 0,
+    val peakPowerWatts: Float = 0f
 ) {
     val deltaPercent: Int get() = (currentPercent - startPercent).coerceAtLeast(0)
 }
@@ -267,6 +291,8 @@ data class AppPreferences(
     val chargeAlertTargetPercent: Int = 85,
     val weakChargerAlertEnabled: Boolean = false,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val showRefreshRateHud: Boolean = false,
+    val refreshRateHudPosition: RefreshHudPosition = RefreshHudPosition.TOP_RIGHT,
     val lastCleanTimestampMs: Long = 0L,
     val totalFreedBytes: Long = 0L,
     val selectedSafUri: String? = null,
@@ -330,6 +356,7 @@ data class BatteryTelemetry(
     val estimatedMinutesRemaining: Int? = null,
     val drainPercentPerHour: Float? = null,
     val etaIsStabilizing: Boolean = false,
+    val etaSourceLabel: String = "",
     val healthConfidence: BatteryConfidence = BatteryConfidence.NONE,
     val dualCellSuspected: Boolean = false,
     val calibratedSessionCount: Int = 0,

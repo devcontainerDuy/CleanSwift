@@ -26,6 +26,8 @@ import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -44,6 +46,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -90,11 +95,20 @@ fun AppCacheSection(
     modifier: Modifier = Modifier
 ) {
     val semantic = TinhGonTheme.semantic
-    val visibleItems = appCacheState.items.filter { it.cacheBytes >= activeFilter.minBytes }
-    val totalCacheBytes = visibleItems.sumOf { it.cacheBytes }
-    val selectedItems = visibleItems.filter { it.packageName in selectedPackages }
+    var showAllApps by remember { mutableStateOf(false) }
+    val filteredItems = remember(appCacheState.items, activeFilter) {
+        appCacheState.items.filter { it.cacheBytes >= activeFilter.minBytes }
+    }
+    val visibleItems = if (showAllApps || filteredItems.size <= DEFAULT_VISIBLE_APP_CACHE_ROWS) {
+        filteredItems
+    } else {
+        filteredItems.take(DEFAULT_VISIBLE_APP_CACHE_ROWS)
+    }
+    val hiddenCount = (filteredItems.size - visibleItems.size).coerceAtLeast(0)
+    val totalCacheBytes = filteredItems.sumOf { it.cacheBytes }
+    val selectedItems = filteredItems.filter { it.packageName in selectedPackages }
     val selectedCount = selectedItems.size
-    val allVisibleSelected = visibleItems.isNotEmpty() && selectedCount == visibleItems.size
+    val allVisibleSelected = filteredItems.isNotEmpty() && selectedCount == filteredItems.size
     val nextQueuedPkg = pendingQueue.firstOrNull()
     val nextQueuedLabel = nextQueuedPkg?.let { pkg ->
         appCacheState.items.firstOrNull { it.packageName == pkg }?.appLabel ?: pkg
@@ -125,7 +139,7 @@ fun AppCacheSection(
                         text = stringResource(
                             R.string.app_cache_total_fmt,
                             FormatUtils.formatCleanSizeVi(totalCacheBytes),
-                            visibleItems.size
+                            filteredItems.size
                         ),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -434,7 +448,7 @@ fun AppCacheSection(
                             )
                         }
 
-                        if (visibleItems.isEmpty()) {
+                        if (filteredItems.isEmpty()) {
                             Text(
                                 text = stringResource(R.string.app_cache_empty_filter),
                                 style = MaterialTheme.typography.bodySmall,
@@ -458,9 +472,38 @@ fun AppCacheSection(
                                     )
                                 }
                             }
+
+                            if (hiddenCount > 0 || (showAllApps && filteredItems.size > DEFAULT_VISIBLE_APP_CACHE_ROWS)) {
+                                HorizontalDivider(
+                                    thickness = 0.75.dp,
+                                    color = semantic.cardBorder.copy(alpha = 0.6f)
+                                )
+                                TextButton(
+                                    onClick = { showAllApps = !showAllApps },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("app_cache_show_more_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (showAllApps) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (showAllApps) {
+                                            stringResource(R.string.task_mgr_show_less)
+                                        } else {
+                                            stringResource(R.string.task_mgr_show_more, hiddenCount)
+                                        },
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
                         }
 
-                        // Compliant cache queue & system storage actions
+                        // Compliant cache queue & system storage actions (compact layout)
                         HorizontalDivider(
                             thickness = 0.75.dp,
                             color = semantic.cardBorder.copy(alpha = 0.7f)
@@ -468,14 +511,9 @@ fun AppCacheSection(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text(
-                                text = stringResource(R.string.app_cache_queue_hint),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                             Button(
                                 onClick = onStartQueue,
                                 enabled = selectedCount > 0,
@@ -493,27 +531,43 @@ fun AppCacheSection(
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
                                     text = stringResource(R.string.app_cache_queue_button, selectedCount),
-                                    style = MaterialTheme.typography.titleSmall
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            OutlinedButton(
-                                onClick = onOpenSystemStorage,
-                                shape = RoundedCornerShape(50.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("open_system_storage_button")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Storage,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = stringResource(R.string.app_cache_open_system_storage),
-                                    style = MaterialTheme.typography.labelLarge
+                                    text = stringResource(R.string.app_cache_queue_step_hint),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                TextButton(
+                                    onClick = onOpenSystemStorage,
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("open_system_storage_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Storage,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = stringResource(R.string.shortcut_storage_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1
+                                    )
+                                }
                             }
                         }
                     }
@@ -690,3 +744,5 @@ private fun CacheFilterChip(
         )
     }
 }
+
+private const val DEFAULT_VISIBLE_APP_CACHE_ROWS = 6

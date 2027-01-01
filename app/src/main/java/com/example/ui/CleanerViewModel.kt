@@ -22,6 +22,7 @@ import com.example.model.CleanItemCategory
 import com.example.model.CleanResult
 import com.example.model.CleanSelection
 import com.example.model.MetricSample
+import com.example.model.RefreshHudPosition
 import com.example.model.SystemSnapshot
 import com.example.model.TaskManagerState
 import com.example.model.ThemeMode
@@ -169,7 +170,11 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                     selection = nextSelection,
                     isScanning = false,
                     isInitialLoading = false,
-                    telemetrySamples = appendSample(state.telemetrySamples, snap)
+                    telemetrySamples = appendSample(
+                        existing = state.telemetrySamples,
+                        snap = snap,
+                        ultraLiteMode = state.preferences.ultraLiteMode
+                    )
                 )
             }
         }
@@ -336,12 +341,20 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
         isCharging = snap.battery.isCharging
     )
 
-    private fun appendSample(existing: List<MetricSample>, snap: SystemSnapshot): List<MetricSample> {
+    private fun maxTelemetrySamples(ultraLiteMode: Boolean): Int =
+        if (ultraLiteMode) MAX_TELEMETRY_SAMPLES_LITE else MAX_TELEMETRY_SAMPLES
+
+    private fun appendSample(
+        existing: List<MetricSample>,
+        snap: SystemSnapshot,
+        ultraLiteMode: Boolean
+    ): List<MetricSample> {
         if (snap.timestampMs <= 0L) return existing
+        val limit = maxTelemetrySamples(ultraLiteMode)
         val next = snapshotToSample(snap)
         val combined = existing + next
-        return if (combined.size > MAX_TELEMETRY_SAMPLES) {
-            combined.takeLast(MAX_TELEMETRY_SAMPLES)
+        return if (combined.size > limit) {
+            combined.takeLast(limit)
         } else {
             combined
         }
@@ -453,7 +466,11 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                     cleanProgressLabel = "",
                     snapshot = freshSnapshot,
                     selection = buildAutoSelection(freshSnapshot, state.snapshot, state.selection),
-                    telemetrySamples = appendSample(state.telemetrySamples, freshSnapshot),
+                    telemetrySamples = appendSample(
+                        existing = state.telemetrySamples,
+                        snap = freshSnapshot,
+                        ultraLiteMode = updatedPrefs.ultraLiteMode
+                    ),
                     latestResult = result,
                     showResultDialog = true,
                     preferences = updatedPrefs
@@ -624,8 +641,43 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
 
     fun setUltraLiteMode(enabled: Boolean) {
         preferencesStore.setUltraLiteMode(enabled)
-        _uiState.update { it.copy(preferences = it.preferences.copy(ultraLiteMode = enabled)) }
+        _uiState.update { state ->
+            val trimmedSamples = if (enabled && state.telemetrySamples.size > MAX_TELEMETRY_SAMPLES_LITE) {
+                state.telemetrySamples.takeLast(MAX_TELEMETRY_SAMPLES_LITE)
+            } else {
+                state.telemetrySamples
+            }
+            state.copy(
+                preferences = state.preferences.copy(ultraLiteMode = enabled),
+                telemetrySamples = trimmedSamples
+            )
+        }
         restartPolling()
+        if (enabled) {
+            viewModelScope.launch {
+                // Allow the toggle recomposition to settle before running a single cooperative GC pass
+                delay(120L)
+                val freshAppRam = repository.trimOwnHeapLight()
+                _uiState.update { state ->
+                    if (!state.preferences.ultraLiteMode) state
+                    else state.copy(snapshot = state.snapshot.copy(appRamBytes = freshAppRam))
+                }
+            }
+        }
+    }
+
+    fun setShowRefreshRateHud(enabled: Boolean) {
+        preferencesStore.setShowRefreshRateHud(enabled)
+        _uiState.update {
+            it.copy(preferences = it.preferences.copy(showRefreshRateHud = enabled))
+        }
+    }
+
+    fun setRefreshRateHudPosition(position: RefreshHudPosition) {
+        preferencesStore.setRefreshRateHudPosition(position)
+        _uiState.update {
+            it.copy(preferences = it.preferences.copy(refreshRateHudPosition = position))
+        }
     }
 
     fun setAutoTrimOnLaunch(enabled: Boolean) {
@@ -1007,7 +1059,11 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
                         state.copy(
                             snapshot = snap,
                             preferences = applyBatterySideEffects(state.preferences, batterySideEffects),
-                            telemetrySamples = appendSample(state.telemetrySamples, snap)
+                            telemetrySamples = appendSample(
+                                existing = state.telemetrySamples,
+                                snap = snap,
+                                ultraLiteMode = state.preferences.ultraLiteMode
+                            )
                         )
                     }
                 }
@@ -1022,5 +1078,6 @@ class CleanerViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         private const val MAX_TELEMETRY_SAMPLES = 36
+        private const val MAX_TELEMETRY_SAMPLES_LITE = 18
     }
 }

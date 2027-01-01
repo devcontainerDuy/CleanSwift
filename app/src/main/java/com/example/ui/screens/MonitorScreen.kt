@@ -51,16 +51,21 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.FormatUtils
+import com.example.model.BatteryChargeSession
 import com.example.model.BatteryChargeStatus
 import com.example.model.BatteryHealthSample
 import com.example.model.BatteryHealthState
 import com.example.model.BatteryPowerSource
 import com.example.model.BatteryTelemetry
 import com.example.model.ChargeChartMode
+import com.example.model.DisplayRefreshInfo
 import com.example.model.MetricSample
+import com.example.model.RefreshHudPosition
 import com.example.model.SystemSnapshot
 import com.example.ui.components.BatteryHealthCard
+import com.example.ui.components.ChargeSessionHistoryCard
 import com.example.ui.components.ChartBadge
+import com.example.ui.components.DisplayRefreshCard
 import com.example.ui.components.SparklineChartCard
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.TinhGonTheme
@@ -70,7 +75,13 @@ import kotlin.math.roundToInt
 fun MonitorScreen(
     snapshot: SystemSnapshot,
     samples: List<MetricSample>,
+    refreshInfo: DisplayRefreshInfo,
+    refreshHudEnabled: Boolean,
+    refreshHudPosition: RefreshHudPosition,
+    onToggleRefreshHud: (Boolean) -> Unit,
     batteryHealthHistory: List<BatteryHealthSample> = emptyList(),
+    chargeSessions: List<BatteryChargeSession> = emptyList(),
+    ultraLiteMode: Boolean = false,
     chargeChartMode: ChargeChartMode,
     onSelectChargeChartMode: (ChargeChartMode) -> Unit,
     onSaveDesignCapacityMah: (Int?) -> Unit,
@@ -134,6 +145,16 @@ fun MonitorScreen(
             )
         }
 
+        // Live Display Refresh Rate Card
+        item(key = "display_refresh_card") {
+            DisplayRefreshCard(
+                refreshInfo = refreshInfo,
+                hudEnabled = refreshHudEnabled,
+                hudPosition = refreshHudPosition,
+                onToggleHud = onToggleRefreshHud
+            )
+        }
+
         // RAM Sparkline Chart
         item(key = "ram_chart") {
             SparklineChartCard(
@@ -148,6 +169,7 @@ fun MonitorScreen(
                 minAxisFloor = 0f,
                 maxAxisCeil = 100f,
                 formatValue = { it.roundToInt().toString() },
+                ultraLiteMode = ultraLiteMode,
                 modifier = Modifier.testTag("ram_sparkline_card")
             )
         }
@@ -166,6 +188,7 @@ fun MonitorScreen(
                 minAxisFloor = 22f,
                 maxAxisCeil = 45f,
                 formatValue = { FormatUtils.formatTemp(it).removeSuffix("°C") },
+                ultraLiteMode = ultraLiteMode,
                 modifier = Modifier.testTag("temp_sparkline_card")
             )
         }
@@ -264,6 +287,7 @@ fun MonitorScreen(
                         )
                     }
                 },
+                ultraLiteMode = ultraLiteMode,
                 modifier = Modifier.testTag("charge_sparkline_card")
             )
         }
@@ -289,6 +313,15 @@ fun MonitorScreen(
                 battery = snapshot.battery,
                 onSaveDesignCapacityMah = onSaveDesignCapacityMah,
                 onResetCalibration = onResetBatteryCalibration
+            )
+        }
+
+        // Charge Session History & Peak Charge Speed (W / mA)
+        item(key = "charge_session_history") {
+            ChargeSessionHistoryCard(
+                sessions = chargeSessions,
+                activeSession = snapshot.battery.activeChargeSession,
+                isCharging = snapshot.battery.status == BatteryChargeStatus.CHARGING
             )
         }
 
@@ -328,6 +361,7 @@ fun MonitorScreen(
                 formatValue = { it.roundToInt().toString() },
                 emptyHint = stringResource(R.string.monitor_health_history_empty),
                 customBadge = healthBadge,
+                ultraLiteMode = ultraLiteMode,
                 modifier = Modifier.testTag("battery_health_history_card")
             )
         }
@@ -571,6 +605,14 @@ private fun BatteryDetailCard(battery: BatteryTelemetry) {
                                 modifier = Modifier.padding(start = 22.dp)
                             )
                         }
+                        if (!battery.etaIsStabilizing && battery.etaSourceLabel.isNotBlank()) {
+                            Text(
+                                text = battery.etaSourceLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                                modifier = Modifier.padding(start = 22.dp)
+                            )
+                        }
                     }
                 }
 
@@ -605,6 +647,23 @@ private fun BatteryDetailCard(battery: BatteryTelemetry) {
                                 style = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMono),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
+                            if (activeSession.peakPowerWatts > 0.1f || activeSession.peakCurrentMa > 0) {
+                                val peakDisplay = when {
+                                    activeSession.peakPowerWatts > 0.1f && activeSession.peakCurrentMa > 0 ->
+                                        "${FormatUtils.formatWattsValue(activeSession.peakPowerWatts)} W (${activeSession.peakCurrentMa} mA)"
+                                    activeSession.peakPowerWatts > 0.1f ->
+                                        "${FormatUtils.formatWattsValue(activeSession.peakPowerWatts)} W"
+                                    else -> "${activeSession.peakCurrentMa} mA"
+                                }
+                                Text(
+                                    text = stringResource(R.string.charge_history_peak_fmt, peakDisplay),
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = JetBrainsMono,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = semantic.healthy
+                                )
+                            }
                             if (activeSession.deltaPercent < 15) {
                                 Text(
                                     text = stringResource(R.string.battery_session_hint),

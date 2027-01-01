@@ -4,6 +4,7 @@ import com.example.model.ActiveChargeSession
 import com.example.model.BatteryChargeSession
 import com.example.model.BatteryChargeStatus
 import com.example.model.BatteryConfidence
+import com.example.model.BatteryPowerSource
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -115,15 +116,30 @@ object BatteryAnalytics {
     }
 
     /**
+     * Normalizes `BATTERY_PROPERTY_CHARGE_COUNTER` to mAh.
+     * Standard Android reports µAh, while a few OEMs report mAh directly.
+     */
+    fun normalizeChargeCounterMah(rawCounter: Int, levelPercent: Int): Int? {
+        if (rawCounter == Int.MIN_VALUE || rawCounter <= 0) return null
+        return when {
+            rawCounter >= 50_000 -> rawCounter / 1000
+            levelPercent >= 20 && rawCounter in 200..MAX_VALID_CAPACITY_MAH -> rawCounter
+            else -> (rawCounter / 1000).takeIf { it > 0 }
+        }
+    }
+
+    /**
      * Piecewise CC-CV integration from `levelPercent` to `targetPercent` (1..100).
      * Scales future segments relative to the *current* segment's factor so that when
      * the phone is already at e.g. 92% (already tapered), we do NOT double-penalize the current.
+     * Guards against inflating weak/USB chargers into phantom fast chargers near 80–99%.
      */
     fun estimateMinutesToTargetCcCv(
         levelPercent: Int,
         targetPercent: Int,
         fullCapacityMah: Int?,
-        chargeCurrentMa: Int?
+        chargeCurrentMa: Int?,
+        powerSource: BatteryPowerSource = BatteryPowerSource.UNKNOWN
     ): Int? {
         if (fullCapacityMah == null || fullCapacityMah !in MIN_VALID_CAPACITY_MAH..MAX_VALID_CAPACITY_MAH) return null
         if (chargeCurrentMa == null || chargeCurrentMa < 80) return null
@@ -132,8 +148,13 @@ object BatteryAnalytics {
         if (start >= target) return null
 
         val currentFactor = ccCvFactorForPercent(start)
-        // Implied base CC current from the observed current at the current SOC stage
-        val impliedCcCurrentMa = (chargeCurrentMa.toFloat() / currentFactor).coerceAtLeast(chargeCurrentMa.toFloat())
+        val rawImpliedCc = (chargeCurrentMa.toFloat() / currentFactor).coerceAtLeast(chargeCurrentMa.toFloat())
+        // USB ports typically cap near 500–900 mA and never hit fast-charge CC taper early
+        val impliedCcCurrentMa = if (powerSource == BatteryPowerSource.USB && chargeCurrentMa <= 950) {
+            rawImpliedCc.coerceAtMost(max(chargeCurrentMa.toFloat(), 950f))
+        } else {
+            rawImpliedCc
+        }
 
         val segments = listOf(
             0 to 80 to 1.00f,
@@ -157,6 +178,59 @@ object BatteryAnalytics {
     }
 
     /**
+     * Resolves best minutes-to-full charging ETA, preferring Android 9+'s native
+     * `computeChargeTimeRemaining()` when valid and falling back to CC-CV physics.
+     * Also gently blends in the observed session slope once Δ% ≥ 4% over ≥ 4 minutes.
+     */
+    fun resolveMinutesToFull(
+        levelPercent: Int,
+        fullCapacityMah: Int?,
+        chargeCurrentMa: Int?,
+        powerSource: BatteryPowerSource,
+        osChargeTimeMs: Long?,
+        activeSession: ActiveChargeSession?
+    ): Pair<Int?, String> {
+        if (levelPercent !in 0..99) return null to ""
+
+        // 1. Prefer official Android OS fuel-gauge estimate when valid (API 28+)
+        if (osChargeTimeMs != null && osChargeTimeMs > 0L) {
+            val osMinutes = (osChargeTimeMs / 60_000.0).roundToInt()
+            if (osMinutes in 1..960) {
+                return osMinutes to "Theo hệ thống Android"
+            }
+        }
+
+        // 2. Fallback: CC-CV physics estimate
+        val ccCvMinutes = estimateMinutesToTargetCcCv(
+            levelPercent = levelPercent,
+            targetPercent = 100,
+            fullCapacityMah = fullCapacityMah,
+            chargeCurrentMa = chargeCurrentMa,
+            powerSource = powerSource
+        ) ?: return null to ""
+
+        // 3. Lightly anchor against real observed charging speed once session has enough span
+        if (activeSession != null &&
+            activeSession.deltaPercent >= 4 &&
+            activeSession.elapsedMinutes >= 4 &&
+            levelPercent < 85
+        ) {
+            val minPerPct = activeSession.elapsedMinutes.toFloat() / activeSession.deltaPercent.toFloat()
+            val remainingPct = (100 - levelPercent).coerceAtLeast(1)
+            // Add realistic taper overhead above 80% for observed slope projection
+            val ccRemaining = (80 - levelPercent).coerceAtLeast(0)
+            val cvRemaining = remainingPct - ccRemaining
+            val slopeMinutes = ((ccRemaining + cvRemaining * 1.65f) * minPerPct).roundToInt().coerceIn(1, 960)
+            if (slopeMinutes.toFloat() / ccCvMinutes.toFloat() in 0.45f..2.2f) {
+                val blended = (ccCvMinutes * 0.6f + slopeMinutes * 0.4f).roundToInt().coerceIn(1, 960)
+                return blended to "Ước tính CC-CV + tốc độ thực"
+            }
+        }
+
+        return ccCvMinutes to "Ước tính đường sạc CC-CV"
+    }
+
+    /**
      * Estimates remaining battery runtime (minutes) during discharging.
      * Cross-checks `chargeCounterMah` against `fullCapacityMah * levelPercent / 100` and discards
      * uncalibrated/stale counter readings that diverge by more than 35%.
@@ -177,7 +251,11 @@ object BatteryAnalytics {
         val remainingMah = when {
             chargeCounterMah != null && chargeCounterMah > 20 && expectedMah != null -> {
                 val ratio = chargeCounterMah.toFloat() / expectedMah
-                if (ratio in 0.65f..1.35f) chargeCounterMah.toFloat() else expectedMah
+                when {
+                    ratio in 0.80f..1.20f -> chargeCounterMah.toFloat()
+                    ratio in 0.65f..1.35f -> (chargeCounterMah.toFloat() + expectedMah) / 2f
+                    else -> expectedMah
+                }
             }
             chargeCounterMah != null && chargeCounterMah > 20 && expectedMah == null -> {
                 chargeCounterMah.toFloat()
@@ -398,6 +476,8 @@ class ChargeSessionTracker {
     private var startCounterMah: Int? = null
     private var lastCounterMah: Int? = null
     private var lastCurrentMa: Int? = null
+    private var peakCurrentMa: Int = 0
+    private var peakPowerWatts: Float = 0f
     private var integratedMah: Double = 0.0
     private var emittedForCurrentCycle: Boolean = false
 
@@ -411,10 +491,15 @@ class ChargeSessionTracker {
         status: BatteryChargeStatus,
         levelPercent: Int,
         chargeCounterMah: Int?,
-        chargeCurrentMa: Int?
+        chargeCurrentMa: Int?,
+        instantCurrentMa: Int? = null,
+        chargePowerWatts: Float? = null
     ): UpdateResult {
         val isCharging = status == BatteryChargeStatus.CHARGING
         val isFull = status == BatteryChargeStatus.FULL
+
+        val peakCurCandidate = (instantCurrentMa ?: chargeCurrentMa)?.takeIf { it in 30..25_000 } ?: 0
+        val peakPowerCandidate = chargePowerWatts?.takeIf { it in 0.1f..MAX_PLAUSIBLE_CHARGE_WATTS_SESSION } ?: 0f
 
         if (isCharging && !active) {
             active = true
@@ -425,6 +510,8 @@ class ChargeSessionTracker {
             startCounterMah = chargeCounterMah
             lastCounterMah = chargeCounterMah
             lastCurrentMa = chargeCurrentMa?.takeIf { it > 0 }
+            peakCurrentMa = peakCurCandidate
+            peakPowerWatts = peakPowerCandidate
             integratedMah = 0.0
             emittedForCurrentCycle = false
             return UpdateResult(
@@ -433,7 +520,9 @@ class ChargeSessionTracker {
                     currentPercent = levelPercent,
                     deliveredMah = 0,
                     avgCurrentMa = lastCurrentMa ?: 0,
-                    elapsedMinutes = 0
+                    elapsedMinutes = 0,
+                    peakCurrentMa = peakCurrentMa,
+                    peakPowerWatts = peakPowerWatts
                 ),
                 finalizedSession = null
             )
@@ -448,6 +537,8 @@ class ChargeSessionTracker {
                 integratedMah += avgCur * (dtMs.toDouble() / 3_600_000.0)
             }
             if (validCur != null) lastCurrentMa = validCur
+            if (peakCurCandidate > peakCurrentMa) peakCurrentMa = peakCurCandidate
+            if (peakPowerCandidate > peakPowerWatts) peakPowerWatts = peakPowerCandidate
             if (chargeCounterMah != null && chargeCounterMah > 0) {
                 if (startCounterMah == null) startCounterMah = chargeCounterMah
                 lastCounterMah = chargeCounterMah
@@ -476,7 +567,9 @@ class ChargeSessionTracker {
                     currentPercent = levelPercent,
                     deliveredMah = deliveredMah.coerceAtLeast(0),
                     avgCurrentMa = avgMa.coerceAtLeast(0),
-                    elapsedMinutes = elapsedMin
+                    elapsedMinutes = elapsedMin,
+                    peakCurrentMa = peakCurrentMa,
+                    peakPowerWatts = peakPowerWatts
                 ),
                 finalizedSession = null
             )
@@ -530,13 +623,20 @@ class ChargeSessionTracker {
         val estFull = (delivered.toFloat() / (deltaPct / 100f)).roundToInt()
         if (estFull !in 800..25_000) return null
 
+        val durationMin = ((nowMs - startTimeMs) / 60_000L).toInt().coerceAtLeast(1)
+        val avgMa = ((delivered.toFloat() / durationMin.toFloat()) * 60f).roundToInt().coerceAtLeast(0)
+
         return BatteryChargeSession(
             timestampMs = nowMs,
             startPercent = startPercent,
             endPercent = lastPercent,
             deliveredMah = delivered,
             estimatedFullMah = estFull,
-            usedChargeCounter = useCounter
+            usedChargeCounter = useCounter,
+            peakCurrentMa = peakCurrentMa.coerceAtLeast(avgMa),
+            peakPowerWatts = peakPowerWatts,
+            avgCurrentMa = avgMa,
+            durationMinutes = durationMin
         )
     }
 
@@ -549,7 +649,13 @@ class ChargeSessionTracker {
         startCounterMah = null
         lastCounterMah = null
         lastCurrentMa = null
+        peakCurrentMa = 0
+        peakPowerWatts = 0f
         integratedMah = 0.0
         emittedForCurrentCycle = false
+    }
+
+    companion object {
+        private const val MAX_PLAUSIBLE_CHARGE_WATTS_SESSION = 240f
     }
 }

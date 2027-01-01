@@ -45,8 +45,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -61,14 +64,19 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.SystemShortcutType
 import com.example.model.AppTab
+import com.example.model.CleanSubTab
 import com.example.model.ThemeMode
 import com.example.ui.CleanerViewModel
 import com.example.ui.components.CleanResultDialog
+import com.example.ui.components.RefreshRateHudOverlay
+import com.example.ui.components.rememberDisplayRefreshInfo
 import com.example.ui.screens.CleanScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.MonitorScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.TinhGonAppTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -78,8 +86,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            val state by viewModel.uiState.collectAsStateWithLifecycle()
-            val darkTheme = when (state.preferences.themeMode) {
+            // Observe only themeMode at root so 2.5s telemetry ticks don't recompose the entire theme tree
+            val themeModeFlow = remember(viewModel) {
+                viewModel.uiState
+                    .map { it.preferences.themeMode }
+                    .distinctUntilChanged()
+            }
+            val themeMode by themeModeFlow.collectAsStateWithLifecycle(initialValue = ThemeMode.SYSTEM)
+            val darkTheme = when (themeMode) {
                 ThemeMode.SYSTEM -> isSystemInDarkTheme()
                 ThemeMode.LIGHT -> false
                 ThemeMode.DARK -> true
@@ -134,6 +148,8 @@ private val Destinations = listOf(
 @Composable
 private fun TinhGonApp(viewModel: CleanerViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val refreshInfo = rememberDisplayRefreshInfo()
+    var cleanSubTab by rememberSaveable { mutableStateOf(CleanSubTab.STORAGE) }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -235,11 +251,12 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                 }
             }
         ) { innerPadding ->
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
             ) {
+                Row(modifier = Modifier.fillMaxSize()) {
                 if (useRail) {
                     NavigationRail(
                         modifier = Modifier
@@ -300,14 +317,28 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                     onQuickClean = viewModel::runQuickClean,
                                     onRescan = { viewModel.refreshSnapshot(showSpinner = true) },
                                     onBoostRam = { viewModel.runTargetedClean(includeRam = true) },
-                                    onCleanStorage = { viewModel.selectTab(AppTab.CLEAN) },
-                                    onOptimizeCpu = { viewModel.runTargetedClean(includeCpu = true) }
+                                    onCleanStorage = {
+                                        cleanSubTab = CleanSubTab.STORAGE
+                                        viewModel.selectTab(AppTab.CLEAN)
+                                    },
+                                    onOptimizeCpu = { viewModel.runTargetedClean(includeCpu = true) },
+                                    onOpenCleanSubTab = { subTab ->
+                                        cleanSubTab = subTab
+                                        viewModel.selectTab(AppTab.CLEAN)
+                                    },
+                                    onOpenMonitor = { viewModel.selectTab(AppTab.MONITOR) }
                                 )
 
                                 AppTab.MONITOR -> MonitorScreen(
                                     snapshot = state.snapshot,
                                     samples = state.telemetrySamples,
+                                    refreshInfo = refreshInfo,
+                                    refreshHudEnabled = state.preferences.showRefreshRateHud,
+                                    refreshHudPosition = state.preferences.refreshRateHudPosition,
+                                    onToggleRefreshHud = viewModel::setShowRefreshRateHud,
                                     batteryHealthHistory = state.preferences.batteryHealthHistory,
+                                    chargeSessions = state.preferences.batteryChargeSessions,
+                                    ultraLiteMode = state.preferences.ultraLiteMode,
                                     chargeChartMode = state.chargeChartMode,
                                     onSelectChargeChartMode = viewModel::setChargeChartMode,
                                     onSaveDesignCapacityMah = viewModel::setCustomDesignCapacityMah,
@@ -328,6 +359,8 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                     pendingAppQueue = state.pendingAppQueue,
                                     sessionCacheFreedBytes = state.sessionCacheFreedBytes,
                                     taskManagerState = state.taskManagerState,
+                                    activeSubTab = cleanSubTab,
+                                    onSelectSubTab = { cleanSubTab = it },
                                     onToggleAppCache = viewModel::toggleAppCacheSelection,
                                     onToggleSafJunk = viewModel::toggleSafJunkSelection,
                                     onToggleSafApk = viewModel::toggleSafApkSelection,
@@ -373,8 +406,11 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                                 AppTab.SETTINGS -> SettingsScreen(
                                     snapshot = state.snapshot,
                                     preferences = state.preferences,
+                                    refreshInfo = refreshInfo,
                                     onToggleUltraLite = viewModel::setUltraLiteMode,
                                     onToggleAutoTrim = viewModel::setAutoTrimOnLaunch,
+                                    onToggleRefreshRateHud = viewModel::setShowRefreshRateHud,
+                                    onSelectRefreshRateHudPosition = viewModel::setRefreshRateHudPosition,
                                     onToggleSmartAlerts = viewModel::setSmartAlertsEnabled,
                                     onToggleChargeAlert = viewModel::setChargeAlertEnabled,
                                     onSelectChargeTarget = viewModel::setChargeAlertTarget,
@@ -388,7 +424,18 @@ private fun TinhGonApp(viewModel: CleanerViewModel) {
                     }
                 }
             }
+
+            // In-app draggable refresh rate HUD pill (zero permissions, stays inside Scaffold safe area)
+            RefreshRateHudOverlay(
+                visible = state.preferences.showRefreshRateHud,
+                position = state.preferences.refreshRateHudPosition,
+                refreshInfo = refreshInfo,
+                ultraLiteMode = state.preferences.ultraLiteMode,
+                onPositionChanged = viewModel::setRefreshRateHudPosition,
+                modifier = Modifier.fillMaxSize()
+            )
         }
+    }
     }
 
     if (state.showResultDialog) {

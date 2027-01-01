@@ -6,7 +6,9 @@ import com.example.model.AppPreferences
 import com.example.model.BatteryChargeSession
 import com.example.model.BatteryHealthSample
 import com.example.model.CleanHistoryEntry
+import com.example.model.RefreshHudPosition
 import com.example.model.ThemeMode
+import kotlin.math.roundToInt
 
 class SystemPreferences(context: Context) {
     private val prefs: SharedPreferences =
@@ -27,6 +29,10 @@ class SystemPreferences(context: Context) {
             if (it in SUPPORTED_CHARGE_TARGETS) it else 85
         }
 
+        val hudPosStr = prefs.getString(KEY_REFRESH_HUD_POS, RefreshHudPosition.TOP_RIGHT.name)
+        val hudPos = runCatching { RefreshHudPosition.valueOf(hudPosStr ?: RefreshHudPosition.TOP_RIGHT.name) }
+            .getOrDefault(RefreshHudPosition.TOP_RIGHT)
+
         return AppPreferences(
             ultraLiteMode = ultraLite,
             autoTrimCacheOnLaunch = prefs.getBoolean(KEY_AUTO_TRIM, true),
@@ -36,6 +42,8 @@ class SystemPreferences(context: Context) {
             chargeAlertTargetPercent = targetPct,
             weakChargerAlertEnabled = prefs.getBoolean(KEY_WEAK_CHARGER_ALERT_ENABLED, false),
             themeMode = theme,
+            showRefreshRateHud = prefs.getBoolean(KEY_SHOW_REFRESH_HUD, false),
+            refreshRateHudPosition = hudPos,
             lastCleanTimestampMs = prefs.getLong(KEY_LAST_CLEAN, 0L),
             totalFreedBytes = prefs.getLong(KEY_TOTAL_FREED, 0L),
             selectedSafUri = prefs.getString(KEY_SAF_URI, null),
@@ -99,6 +107,14 @@ class SystemPreferences(context: Context) {
 
     fun setThemeMode(mode: ThemeMode) {
         prefs.edit().putString(KEY_THEME, mode.name).apply()
+    }
+
+    fun setShowRefreshRateHud(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SHOW_REFRESH_HUD, enabled).apply()
+    }
+
+    fun setRefreshRateHudPosition(position: RefreshHudPosition) {
+        prefs.edit().putString(KEY_REFRESH_HUD_POS, position.name).apply()
     }
 
     fun setSafUri(uriString: String?) {
@@ -237,7 +253,20 @@ class SystemPreferences(context: Context) {
     private fun encodeChargeSessions(list: List<BatteryChargeSession>): String {
         return list.joinToString(ENTRY_SEP) { s ->
             val counterFlag = if (s.usedChargeCounter) 1 else 0
-            "${s.timestampMs}$FIELD_SEP${s.startPercent}$FIELD_SEP${s.endPercent}$FIELD_SEP${s.deliveredMah}$FIELD_SEP${s.estimatedFullMah}$FIELD_SEP$counterFlag"
+            // Store peak power in integer tenths of a watt to stay locale-independent
+            val peakPowerTenths = (s.peakPowerWatts * 10f).roundToInt().coerceIn(0, 2400)
+            listOf(
+                s.timestampMs,
+                s.startPercent,
+                s.endPercent,
+                s.deliveredMah,
+                s.estimatedFullMah,
+                counterFlag,
+                s.peakCurrentMa.coerceAtLeast(0),
+                peakPowerTenths,
+                s.avgCurrentMa.coerceAtLeast(0),
+                s.durationMinutes.coerceAtLeast(0)
+            ).joinToString(FIELD_SEP)
         }
     }
 
@@ -252,7 +281,22 @@ class SystemPreferences(context: Context) {
             val delivered = parts[3].toIntOrNull() ?: return@mapNotNull null
             val estFull = parts[4].toIntOrNull()?.takeIf { it in 800..25_000 } ?: return@mapNotNull null
             val useCounter = parts[5] == "1"
-            BatteryChargeSession(ts, start, end, delivered, estFull, useCounter)
+            val peakMa = parts.getOrNull(6)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val peakPowerW = (parts.getOrNull(7)?.toIntOrNull()?.coerceIn(0, 2400) ?: 0) / 10f
+            val avgMa = parts.getOrNull(8)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            val durMin = parts.getOrNull(9)?.toIntOrNull()?.coerceAtLeast(0) ?: 0
+            BatteryChargeSession(
+                timestampMs = ts,
+                startPercent = start,
+                endPercent = end,
+                deliveredMah = delivered,
+                estimatedFullMah = estFull,
+                usedChargeCounter = useCounter,
+                peakCurrentMa = peakMa,
+                peakPowerWatts = peakPowerW,
+                avgCurrentMa = avgMa,
+                durationMinutes = durMin
+            )
         }.takeLast(MAX_CHARGE_SESSIONS)
     }
 
@@ -269,6 +313,8 @@ class SystemPreferences(context: Context) {
         private const val KEY_LAST_CHARGE_ALERT_TS = "last_charge_alert_ts"
         private const val KEY_LAST_WEAK_CHARGER_ALERT_TS = "last_weak_charger_alert_ts"
         private const val KEY_THEME = "theme_mode"
+        private const val KEY_SHOW_REFRESH_HUD = "show_refresh_rate_hud"
+        private const val KEY_REFRESH_HUD_POS = "refresh_rate_hud_pos"
         private const val KEY_LAST_CLEAN = "last_clean_ts"
         private const val KEY_TOTAL_FREED = "total_freed_bytes"
         private const val KEY_SAF_URI = "selected_saf_uri"

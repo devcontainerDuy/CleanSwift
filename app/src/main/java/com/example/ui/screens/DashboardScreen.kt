@@ -19,6 +19,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Eco
 import androidx.compose.material.icons.rounded.History
@@ -46,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.FormatUtils
 import com.example.model.AppPreferences
+import com.example.model.CleanSubTab
 import com.example.model.SystemSnapshot
 import com.example.model.ThermalLevel
 import com.example.ui.components.HealthGaugeCard
@@ -65,14 +68,16 @@ fun DashboardScreen(
     onBoostRam: () -> Unit,
     onCleanStorage: () -> Unit,
     onOptimizeCpu: () -> Unit,
+    onOpenCleanSubTab: (CleanSubTab) -> Unit = { onCleanStorage() },
+    onOpenMonitor: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val semantic = TinhGonTheme.semantic
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         // Header row with lightweight badges
         item(key = "header") {
@@ -167,11 +172,68 @@ fun DashboardScreen(
             )
         }
 
+        // Quick-access shortcut bar (1 tap to Storage, App Cache, RAM Tasks, or Battery Charts)
+        item(key = "quick_shortcuts") {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = stringResource(R.string.dashboard_quick_actions),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    QuickShortcutButton(
+                        icon = Icons.Rounded.Storage,
+                        label = stringResource(R.string.dashboard_shortcut_storage),
+                        accent = semantic.storageAccent,
+                        accentContainer = semantic.storageContainer,
+                        onClick = { onOpenCleanSubTab(CleanSubTab.STORAGE) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dashboard_shortcut_storage")
+                    )
+                    QuickShortcutButton(
+                        icon = Icons.Rounded.Apps,
+                        label = stringResource(R.string.dashboard_shortcut_cache),
+                        accent = MaterialTheme.colorScheme.primary,
+                        accentContainer = MaterialTheme.colorScheme.primaryContainer,
+                        onClick = { onOpenCleanSubTab(CleanSubTab.APP_CACHE) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dashboard_shortcut_cache")
+                    )
+                    QuickShortcutButton(
+                        icon = Icons.Rounded.Memory,
+                        label = stringResource(R.string.dashboard_shortcut_tasks),
+                        accent = semantic.cpuAccent,
+                        accentContainer = semantic.cpuContainer,
+                        onClick = { onOpenCleanSubTab(CleanSubTab.RAM_TASKS) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dashboard_shortcut_tasks")
+                    )
+                    QuickShortcutButton(
+                        icon = Icons.AutoMirrored.Rounded.ShowChart,
+                        label = stringResource(R.string.dashboard_shortcut_battery),
+                        accent = semantic.healthy,
+                        accentContainer = semantic.healthyContainer,
+                        onClick = onOpenMonitor,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("dashboard_shortcut_battery")
+                    )
+                }
+            }
+        }
+
         // Real RAM & Storage Cards side-by-side
         item(key = "ram_storage_row") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 val ramColor = when {
                     snapshot.ramUsedFraction >= 0.85f -> semantic.heavy
@@ -260,7 +322,7 @@ fun DashboardScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(16.dp)
+                        .padding(14.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -335,7 +397,7 @@ fun DashboardScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -401,7 +463,7 @@ fun DashboardScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -536,6 +598,55 @@ private fun MetricGridCard(
                 text = subHint,
                 style = MaterialTheme.typography.labelMedium,
                 color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun QuickShortcutButton(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    accentContainer: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val semantic = TinhGonTheme.semantic
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, semantic.cardBorder),
+        tonalElevation = 0.dp
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 10.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = accentContainer,
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = label,
+                    tint = accent,
+                    modifier = Modifier.padding(7.dp)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
